@@ -70,7 +70,24 @@ internal class AppMixingServiceDelegate(private val service: Service) : MixingSe
         }
 
         override suspend fun disconnect() = controller.disconnect()
-        override fun close() = controller.close()
+        override fun close() {
+            controller.close()
+            // v118(20142)：CarWith 的 CarlifeConnectService 一收会话就 stopSelf，onDestroy 顺带
+            // 把整个进程带走——常驻的三条 SDP 记录（cafe / 0a77 / 1101）也跟着消失。于是用户下一次
+            // 点绿色图标时，车机在它那一次发现窗口里命中 0 条，只能等我们 5 秒后的出站探测，而那时
+            // 车机 SPP 往往还没开（20141 日志：phone 出站被拒整整 20 s，随后 raw channel2 假连上）。
+            // 20140 日志里车机能在记录发布后 0.3 s 就连 1101，证明"记录在位"本身就是车机主动连入
+            // 的前提。这里在会话关闭后把常驻前台服务续上，保住进程与记录，让记录跨 attempt 存活。
+            runCatching {
+                ContextCompat.startForegroundService(
+                    service.applicationContext,
+                    Intent(service.applicationContext, CarVexForegroundService::class.java),
+                )
+                BridgeStore.log("", "[carvex.keepalive] foreground service restarted after session close; SDP records stay published")
+            }.onFailure {
+                BridgeStore.log("", "[carvex.keepalive] restart after session close failed: " + (it.message ?: it.javaClass.simpleName))
+            }
+        }
         override fun setVideoBitrate(value: Int) = controller.setVideoBitrate(value)
         override fun sendHostKey(code: Int) = controller.triggerCarWithKey(code)
         override fun startHostAudioProbe() = controller.startCarWithAudioProbe()
