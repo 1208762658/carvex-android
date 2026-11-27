@@ -2,6 +2,7 @@ package io.github.iamr0s.carvex
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
@@ -62,8 +63,13 @@ object WiapSourcePublisher {
     // v115：iPhone 侧暴露的第二条 iAP2 记录挂在标准 SPP UUID 0x1101 下（名字 "Wireless iAP v2"），
     // 见 research/protocol/bluetooth_rfcomm/runtime/observations/sdp-records-iap2.md §3。
     // 本机此前只发 …cafe 与 0x0a77，车机按 0x1101 搜"第二条 iAP2 入口"时命中 0 条。
-    // 只发布、不在会话内当 iAP 通道使用：公共 API 无法写 0x0009/0x0008 属性，
-    // 也无法保证这条通道的语义与 iPhone 一致，所以入站连接只做观测后立即关闭。
+    // v117(20141)：20140 日志（20140，10:06:34–10:06:56）证明这条记录一发出去车机就来连：
+    //   SPP (1101) publication active 10:06:34.731 → SPP 1101 inbound 10:06:35.029（0.3 s）
+    // 而我们按 v115 的策略立刻 close 了它，随后 10:06:39.7 反向出站探测 cafe，车机 iAP 服务
+    // 连续 11 次静默 → NO_SYN 16200ms 拆链。也就是说车机已经把 iAP 服务挂在这条入站连接上等
+    // 握手，门是**我们**关的。所以这里改成与 cafe/0a77 同等待遇：接住并进 pendingInbound，
+    // 由会话优先取用（Bootstrap 的 persistent-inbound 分支）。
+    // 兜底：只收已配对对端；已有有效入站 socket 时不覆盖（先到者优先），任何异常只记日志。
     private val SPP = UUID.fromString("00001101-0000-1000-8000-00805f9b34fb")
     private val SPP_NAME = "Wireless iAP v2"
 
@@ -146,7 +152,7 @@ object WiapSourcePublisher {
             sppSocket = runCatching {
                 adapter.listenUsingRfcommWithServiceRecord(SPP_NAME, SPP)
             }.onSuccess {
-                BridgeStore.log("", "[carvex.sdp] SPP (1101) publication active as \"" + SPP_NAME + "\"; observation only, not a WiAP channel")
+                BridgeStore.log("", "[carvex.sdp] SPP (1101) publication active as \"" + SPP_NAME + "\"; inbound is queued for the session")
                 spawnSppAcceptLoop(it)
             }.onFailure {
                 BridgeStore.log("", "[carvex.sdp] SPP (1101) registration failed: ${it.message}")
@@ -155,17 +161,40 @@ object WiapSourcePublisher {
     }
 
     /**
-     * v115 SPP 通道的入站循环：**不进 pendingInbound**，也不交给会话。
-     * 目的只是让车机按 0x1101 搜索时能命中一条记录（iPhone 的第二条 iAP2 入口形态）。
-     * 崩溃防御：read/close 全部 runCatching，任何异常只写日志。
+     * v115/v117 SPP 0x1101 通道的入站循环：与 cafe/0a77 同等，接住即进 pendingInbound。
+     * 车机 20140 日志里在这条通道上 0.3 s 就来连，说明它把 iAP 服务挂在这里等握手；
+     * 关掉它等于把车机自己的连接尝试判死，这正是"点一次不进、要再点一次"的最后一环。
+     * 兜底：只收已配对对端（WiAP 只服务那台车机）；已排队有效入站时不覆盖；
+     * read/close/accept 全部 runCatching，异常只写日志，绝不抛到进程。
      */
     private fun spawnSppAcceptLoop(socket: BluetoothServerSocket) {
         val thread = Thread {
             while (true) {
                 val accepted = runCatching { socket.accept() }.getOrNull() ?: break
-                val remote = runCatching { accepted.remoteDevice?.address ?: "<none>" }.getOrDefault("<none>")
-                BridgeStore.log("", "[carvex.sdp] SPP 1101 inbound from " + remote + "; observation only, closing without handing to session")
-                runCatching { accepted.close() }
+                val device = runCatching { accepted.remoteDevice }.getOrNull()
+                val remote = runCatching { device?.address ?: "<none>" }.getOrDefault("<none>")
+                val bonded = runCatching { device?.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
+                if (!bonded) {
+                    BridgeStore.log("", "[carvex.sdp] SPP 1101 inbound from " + remote + " rejected: not a paired peer")
+                    runCatching { accepted.close() }
+                    continue
+                }
+                var queued = false
+                synchronized(pendingLock) {
+                    val current = pendingInbound
+                    if (current != null && current.isConnected) {
+                        BridgeStore.log("", "[carvex.sdp] SPP 1101 inbound from " + remote + " dropped: an earlier inbound socket is already queued")
+                    } else {
+                        runCatching { current?.close() }
+                        pendingInbound = accepted
+                        queued = true
+                    }
+                }
+                if (queued) {
+                    BridgeStore.log("", "[carvex.sdp] SPP 1101 inbound from " + remote + " queued as WiAP inbound (iPhone second-entry semantics)")
+                } else {
+                    runCatching { accepted.close() }
+                }
             }
         }
         thread.isDaemon = true
