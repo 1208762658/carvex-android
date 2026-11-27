@@ -59,8 +59,17 @@ object WiapSourcePublisher {
     private val LEGACY_NAME = "Wireless iAP"
     private val V2_NAME = "Wireless iAP v2"
 
+    // v115：iPhone 侧暴露的第二条 iAP2 记录挂在标准 SPP UUID 0x1101 下（名字 "Wireless iAP v2"），
+    // 见 research/protocol/bluetooth_rfcomm/runtime/observations/sdp-records-iap2.md §3。
+    // 本机此前只发 …cafe 与 0x0a77，车机按 0x1101 搜"第二条 iAP2 入口"时命中 0 条。
+    // 只发布、不在会话内当 iAP 通道使用：公共 API 无法写 0x0009/0x0008 属性，
+    // 也无法保证这条通道的语义与 iPhone 一致，所以入站连接只做观测后立即关闭。
+    private val SPP = UUID.fromString("00001101-0000-1000-8000-00805f9b34fb")
+    private val SPP_NAME = "Wireless iAP v2"
+
     @Volatile private var legacySocket: BluetoothServerSocket? = null
     @Volatile private var v2Socket: BluetoothServerSocket? = null
+    @Volatile private var sppSocket: BluetoothServerSocket? = null
     private val started = AtomicBoolean(false)
 
     /** 车机主动连入、尚未被会话取用的 socket。 */
@@ -102,7 +111,7 @@ object WiapSourcePublisher {
      */
     @Synchronized
     fun ensureActive(context: Context) {
-        if (legacySocket != null && v2Socket != null) return
+        if (legacySocket != null && v2Socket != null && sppSocket != null) return
         val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
         if (adapter == null || !adapter.isEnabled) {
             BridgeStore.log("", "Persistent WiAP source inactive: Bluetooth off")
@@ -132,6 +141,36 @@ object WiapSourcePublisher {
                 BridgeStore.log("", "Persistent WiAP source V2 registration failed: ${it.message}")
             }.getOrNull()
         }
+        // v115：第三条记录，对齐 iPhone 的 SPP 入口形态。失败只记日志，不影响 WiAP 主链路。
+        if (sppSocket == null) {
+            sppSocket = runCatching {
+                adapter.listenUsingRfcommWithServiceRecord(SPP_NAME, SPP)
+            }.onSuccess {
+                BridgeStore.log("", "[carvex.sdp] SPP (1101) publication active as \"" + SPP_NAME + "\"; observation only, not a WiAP channel")
+                spawnSppAcceptLoop(it)
+            }.onFailure {
+                BridgeStore.log("", "[carvex.sdp] SPP (1101) registration failed: ${it.message}")
+            }.getOrNull()
+        }
+    }
+
+    /**
+     * v115 SPP 通道的入站循环：**不进 pendingInbound**，也不交给会话。
+     * 目的只是让车机按 0x1101 搜索时能命中一条记录（iPhone 的第二条 iAP2 入口形态）。
+     * 崩溃防御：read/close 全部 runCatching，任何异常只写日志。
+     */
+    private fun spawnSppAcceptLoop(socket: BluetoothServerSocket) {
+        val thread = Thread {
+            while (true) {
+                val accepted = runCatching { socket.accept() }.getOrNull() ?: break
+                val remote = runCatching { accepted.remoteDevice?.address ?: "<none>" }.getOrDefault("<none>")
+                BridgeStore.log("", "[carvex.sdp] SPP 1101 inbound from " + remote + "; observation only, closing without handing to session")
+                runCatching { accepted.close() }
+            }
+        }
+        thread.isDaemon = true
+        thread.name = "sdp-spp-accept"
+        thread.start()
     }
 
     /**
@@ -179,8 +218,10 @@ object WiapSourcePublisher {
     fun releaseAll(reason: String) {
         runCatching { legacySocket?.close() }
         runCatching { v2Socket?.close() }
+        runCatching { sppSocket?.close() }
         legacySocket = null
         v2Socket = null
+        sppSocket = null
         synchronized(pendingLock) {
             pendingInbound?.let { runCatching { it.close() } }
             pendingInbound = null
