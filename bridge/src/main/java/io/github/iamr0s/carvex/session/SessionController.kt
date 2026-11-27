@@ -268,8 +268,16 @@ class SessionController(
         // 记一行日志、返回 null、画面照旧满帧推送 → 车机拿不回前台，只能反复请求。
         // 修法是让位而不断开：停画面帧、保留 media 通道与 iAP2/音频，等同于 iPhone 的 CarPlay
         // 挂后台。恢复信号用 fps≥60（车机把前台还给我们）与下一次画面触摸双保险。
+        // v116(20140)：20138 延长日志（d1a7668f，11:11:14/11:11:15）证明 v113 的让位被自己
+        // 拆掉：点击后 0.74 s 就收到一次新的画面触摸（用户以为画面卡住去点），立刻 resume →
+        // 车机又被满帧拉回前台。同时 04:27 连点 31 次的旧日志显示车机每被点一次都把 fps 拨到
+        // 30（缩后台）再拨回 60（前台），拨回 60 正是"被新帧拉回"的物理表现。所以让位必须给
+        // 车机一个不被我们打断的窗口：hold 期内 touch 与 fps=60 都只记日志，不做恢复。
+        val BACK_TO_HOLD_MS=5000L
         val backToLauncherAt=java.util.concurrent.atomic.AtomicLong(0)
         val videoSuspended=java.util.concurrent.atomic.AtomicBoolean(false)
+        val backToLauncherFps=java.util.concurrent.atomic.AtomicBoolean(false)
+        var backToLauncherHoldJob:Job?=null
         val keyLock=Any()
         val musicLock=Any()
         val latestMusic=AtomicReference<NowPlayingUpdate.Track?>(null)
@@ -339,21 +347,37 @@ class SessionController(
          * 只停画面帧投递：不 teardown screen、不 closeVideo、不 disconnect —— media 通道协商
          * 结果、音频、iAP2 全部保持，这就是"CarPlay 挂后台而会话不断"。
          */
-        fun suspendVideo(reason:String):Boolean{
-            if(videoSuspended.getAndSet(true))return true
-            backToLauncherAt.set(SystemClock.elapsedRealtime())
-            val applied=runCatching{video?.suspendSend(true)==true}.getOrDefault(false)
-            BridgeStore.log(id,"[carvex.backto] suspend video send reason="+reason+" applied="+applied+
-                "; media channel, audio and iAP2 untouched")
-            return applied
-        }
         fun resumeVideo(reason:String):Boolean{
             if(!videoSuspended.getAndSet(false))return true
+            backToLauncherHoldJob?.cancel();backToLauncherHoldJob=null
+            backToLauncherFps.set(false)
             val encoder=video
             val skipped=runCatching{encoder?.takeSuspendSkips()}.getOrDefault(0L)
             val applied=runCatching{encoder?.suspendSend(false)==true}.getOrDefault(false)
             BridgeStore.log(id,"[carvex.backto] resume video send reason="+reason+" applied="+applied+
                 " droppedFrames="+skipped+"; an IDR was requested to rebuild the reference chain")
+            return applied
+        }
+        fun suspendVideo(reason:String):Boolean{
+            if(videoSuspended.getAndSet(true))return true
+            backToLauncherAt.set(SystemClock.elapsedRealtime())
+            backToLauncherFps.set(false)
+            val applied=runCatching{video?.suspendSend(true)==true}.getOrDefault(false)
+            BridgeStore.log(id,"[carvex.backto] suspend video send reason="+reason+" applied="+applied+
+                " holdMs="+BACK_TO_HOLD_MS+"; media channel, audio and iAP2 untouched")
+            backToLauncherHoldJob?.cancel()
+            backToLauncherHoldJob=scope.launch{
+                delay(BACK_TO_HOLD_MS)
+                if(!videoSuspended.get()||ended.get())return@launch
+                if(backToLauncherFps.get()){
+                    BridgeStore.log(id,"[carvex.backto] hold expired with the host still asking 60fps; "+
+                        "it never left the cast page, restoring video send")
+                    resumeVideo("hold-expired-fps60")
+                }else{
+                    BridgeStore.log(id,"[carvex.backto] hold expired with no 60fps request; "+
+                        "host stayed background, keeping video send suspended until the next touch")
+                }
+            }
             return applied
         }
         val h=r.own(hostFactory(context,object:HostCallbacks {
@@ -541,8 +565,15 @@ class SessionController(
                 if(!ended.get()){
                     if(value<=0){BridgeStore.log(id,"${"Invalid host FPS request ignored: "}${value}");return}
                     BridgeStore.log(id,"${"Dynamic FPS requested="}${value}")
-                    // v113：车机把前台帧率拨回 60 = 它已回到投屏界面，让位结束。
-                    if(value>=60)resumeVideo("host-fps-"+value)
+                    // v113/v116：车机把前台帧率拨回 60 = 它想回到投屏界面。但 04:27 的日志证明
+                    // 这个 60 也可能是"被新帧拉回"的产物，让位窗口内先按住不恢复。
+                    if(value>=60){
+                        if(videoSuspended.get()&&!ended.get()&&
+                            SystemClock.elapsedRealtime()-backToLauncherAt.get()<BACK_TO_HOLD_MS){
+                            backToLauncherFps.set(true)
+                            BridgeStore.log(id,"[carvex.backto] host fps="+value+" during launcher hold ignored")
+                        }else resumeVideo("host-fps-"+value)
+                    }
                     pendingHostFps.set(value)
                     applyDynamicFps?.invoke(value)
                 }
@@ -750,8 +781,11 @@ class SessionController(
                 val now=SystemClock.uptimeMillis()
                 val action=when{sample.pressed&&!pressed->{downTime=now;MotionEvent.ACTION_DOWN};sample.pressed->MotionEvent.ACTION_MOVE;pressed->MotionEvent.ACTION_UP;else->return@synchronized true}
                 if(action==MotionEvent.ACTION_DOWN&&videoSuspended.get()&&!ended.get()){
-                    // 让位后又出现了画面触摸 = 车机已把前台还给投屏，立刻恢复出图。
-                    resumeVideo("touch")
+                    // v116：让位窗口内出现的触摸不再当作"车机已把前台还给投屏"。
+                    // 20138 日志里正是这一下 0.74 s 的误触把 v113 的让位拆掉了。
+                    val held=SystemClock.elapsedRealtime()-backToLauncherAt.get()
+                    if(held>=BACK_TO_HOLD_MS) resumeVideo("touch")
+                    else BridgeStore.log(id,"[carvex.backto] touch during launcher hold ignored elapsedMs="+held)
                 }
                 pressed=sample.pressed;lastX=mapped.x;lastY=mapped.y
                 val event=MotionEvent.obtain(downTime,now,action,mapped.x,mapped.y,0).apply{source=InputDevice.SOURCE_TOUCHSCREEN}
