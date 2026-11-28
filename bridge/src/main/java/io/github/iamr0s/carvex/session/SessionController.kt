@@ -1092,8 +1092,16 @@ class SessionController(
                 BridgeStore.log(id,"Video bitrate="+bitrate+" candidates="+candidates+
                     " (hostHint="+hostHint+" normalized="+normalizedHint+" nominal="+nominal+
                     " hintPixels="+hintPixels+" actualPixels="+actualPixels+" codecCeiling="+videoCeiling+")")
+                val videoStartedAt=android.os.SystemClock.elapsedRealtime()
                 fun makeEncoder(rate:Int)=VideoEncoder(hostWidth,hostHeight,rate,bitrate,format,r,{b,config,pts->air.send(b,config,pts)},{n->
                     val count=frames.incrementAndGet();bytes.addAndGet(n.toLong())
+                    if(count==1L&&!ended.get()){
+                        // [carvex.firstframe]：车机在 RECORD 后等首帧的容忍窗口只有几秒，这一行是
+                        // "到底有没有帧 / 多久才出帧"的唯一直接证据。
+                        BridgeStore.log(id,"[carvex.firstframe] first encoded frame bytes="+n+
+                            " elapsedMs="+(android.os.SystemClock.elapsedRealtime()-videoStartedAt)+
+                            " stage="+BridgeStore.state.value.stage)
+                    }
                     if(count==1L&&!ended.get())BridgeStore.update(id){
                         if(it.stage==Stage.WAIT_FRAME)it.copy(stage=Stage.STREAMING,frames=count,bytes=bytes.get(),detail="首个视频帧已写入通道；车机画面、触摸和持续运行尚待实机确认") else it
                     }
@@ -1121,7 +1129,11 @@ class SessionController(
                 }},stopSend={air.closeVideo()},
                     // Opt-in latency trade: the front surface is the only way a still CarWith picture
                     // gets a P frame, and it costs a blit per frame plus a few frames of latency.
-                    frontSurface=o.frontSurface&&fromHost)
+                    // v119：宿主接管画面时强制启用 front surface。20142 的入站场（车机自己连我们）
+                    // 全部停在车机 App-Connect 加载页，CarWith 画布静止 -> 编码器没有输出 -> 车机
+                    // 在 RECORD 后约 2.4 s 关掉 RTSP（control-transport EOF）。front surface 是静止
+                    // 画面回到编码器的唯一通道，这里不再让它做可选开关，代价是几帧延迟。
+                    frontSurface=fromHost||o.frontSurface)
                 val v=r.own(makeEncoder(fps));video=v
                 BridgeStore.log(id,"${"AVC selected name="}${v.encoderName}${" hardware="}${v.hardwareAccelerated}${" size="}${hostWidth}${"x"}${hostHeight}${" fps="}${fps}${" bitrate="}${v.initialBitrate}")
                 BridgeStore.update(id){it.copy(width=hostWidth,height=hostHeight,targetFps=fps,maxFps=fpsLimit,targetBitrate=v.initialBitrate)}
@@ -1162,7 +1174,7 @@ class SessionController(
                     // The host renders into whatever surface it is handed and never repaints on its own,
                     // so it renders into the encoder's front surface: that is the only way a still host
                     // picture gets back into the encoder.
-                    BridgeStore.log(id,if(o.frontSurface)"CarWith host owns the frame source; still pictures are resent via the encoder front surface" else "CarWith host owns the frame source; front surface disabled, so no P frames while still (latency first)")
+                    BridgeStore.log(id,if(fromHost||o.frontSurface)"CarWith host owns the frame source; still pictures are resent via the encoder front surface" else "CarWith host owns the frame source; front surface disabled, so no P frames while still (latency first)")
                     h.surface(v.surface,hostWidth,hostHeight,o.dpi)
                 }
                 // Both paths own the encoder surface at this point, so both must advance the stage;
