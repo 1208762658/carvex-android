@@ -104,6 +104,8 @@ object WiapSourcePublisher {
         BluetoothRoleGate.persistentSourceActive = { active() }
         BluetoothRoleGate.takePendingInbound = { takePending() }
         BluetoothRoleGate.pendingInboundReady = { peekPending() }
+        // v122：息屏待机锁。车机连入发生在 attempt 之前，那几秒原本一把锁都没有。
+        runCatching { io.github.iamr0s.carvex.session.StandbyWakeLock.install(app) }
         BridgeStore.log("", "Persistent WiAP source publisher started; waiting for Bluetooth")
         // BLE 拓扑观测挂在常驻入口：会话只有几秒，扫描/广播必须跨会话跑才能判阴性。
         runCatching { BleTopologyProbe.start(app) }
