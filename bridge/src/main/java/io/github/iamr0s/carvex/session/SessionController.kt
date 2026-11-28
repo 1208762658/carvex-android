@@ -354,8 +354,11 @@ class SessionController(
             val encoder=video
             val skipped=runCatching{encoder?.takeSuspendSkips()}.getOrDefault(0L)
             val applied=runCatching{encoder?.suspendSend(false)==true}.getOrDefault(false)
+            // v120：恢复时重新声明"无线 CarPlay 可用"，车机才会把 CarPlay 重新摆回前台。
+            val availability=runCatching{activeAir?.announceCarPlayAvailability(true)==true}.getOrDefault(false)
             BridgeStore.log(id,"[carvex.backto] resume video send reason="+reason+" applied="+applied+
-                " droppedFrames="+skipped+"; an IDR was requested to rebuild the reference chain")
+                " droppedFrames="+skipped+" availabilityWireless=1 sent="+availability+
+                "; an IDR was requested to rebuild the reference chain")
             return applied
         }
         fun suspendVideo(reason:String):Boolean{
@@ -363,7 +366,11 @@ class SessionController(
             backToLauncherAt.set(SystemClock.elapsedRealtime())
             backToLauncherFps.set(false)
             val applied=runCatching{video?.suspendSend(true)==true}.getOrDefault(false)
+            // v120：先按 accessoryd 的真实 0x4300 结构声明无线 CarPlay 不可用，车机据此把界面
+            // 退回原生 UI；iAP2 与 AirPlay 连接本身不动（可用性 ≠ 断连）。
+            val availability=runCatching{activeAir?.announceCarPlayAvailability(false)==true}.getOrDefault(false)
             BridgeStore.log(id,"[carvex.backto] suspend video send reason="+reason+" applied="+applied+
+                " availabilityWireless=0 sent="+availability+
                 " holdMs="+BACK_TO_HOLD_MS+"; media channel, audio and iAP2 untouched")
             backToLauncherHoldJob?.cancel()
             backToLauncherHoldJob=scope.launch{

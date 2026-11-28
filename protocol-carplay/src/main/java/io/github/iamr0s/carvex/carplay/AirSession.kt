@@ -1990,4 +1990,32 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
         teardownScreen("close")
         runCatching{video?.close()}
     }
+    /** v120：「跳转车机 / 返回车机」的协议侧开关。
+     *
+     *  形态取自 accessoryd `_iap2_CarPlayAvailability`（0x10016e004）的反汇编：
+     *  `mov w1,#0x4300` 之后按三组参数构造，与它自己的日志
+     *  `iap2_CarPlayAvailability: %@, wiredAvailable %@, usbIdentifier %@,
+     *   wirelessAvailable %@, bluetoothIdentifier %@, themeAssetsAvailable %@` 一一对应：
+     *    组 0 { 0 = wiredAvailable, 1 = usbIdentifier }
+     *    组 1 { 0 = wirelessAvailable, 1 = bluetoothIdentifier }
+     *    组 2 { 0 = themeAssetsAvailable }
+     *  也就是说 **无线是否可用** 是「组 1 的参数 0」，而之前 v14.6 发的是「组 0 参数 0」，
+     *  等于只声明了有线可用、无线根本没表态，所以 866F 从来没有对 0x4300 有过反应。
+     *  这里按真实结构声明：wireless=false → 车机判定无线 CarPlay 已不可用，通常会把界面
+     *  退回原生 UI 而保留已建立的 iAP2/AirPlay 连接；恢复时再声明 true。
+     *  纯尽力而为：调用点只记日志，不因发送失败中断会话。 */
+    fun announceCarPlayAvailability(wireless:Boolean,wired:Boolean=true):Boolean{
+        val bt=options.phoneMac.takeIf{it.isNotBlank()}
+        return runCatching{
+            val groups=buildList{
+                add(0 to IapWire.fields(listOf(0 to byteArrayOf(if(wired)1 else 0))))
+                add(1 to IapWire.fields(buildList{
+                    add(0 to byteArrayOf(if(wireless)1 else 0))
+                    if(bt!=null)add(1 to IapWire.cstring(bt))
+                }))
+            }
+            runtime.send(0x4300,groups)
+        }.onFailure{t->log("[carvex.backto] 0x4300 availability send failed: "+t.javaClass.simpleName)}
+            .getOrDefault(false)
+    }
 }
