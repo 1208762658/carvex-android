@@ -220,6 +220,10 @@ class SessionController(
         val queueMs=AtomicLong();val writeMs=AtomicLong();val idr=AtomicLong()
         val idleRepeats=AtomicLong();val idleRepeatFailures=AtomicLong()
         var measuredAt=System.nanoTime();var measuredFrames=0L;var measuredBytes=0L;var measuredEncoded=0L
+        // v122：实时帧率也要落盘。20145 那次"唯一次无感成功"的现场里，frames/encoded 每秒只进了
+        // UI state，disk 上一行都没有，于是"感觉只有 30 帧"没法证实也没法证伪。
+        var metricsTick=0
+        var logAtNanos=System.nanoTime();var logFramesBase=0L;var logBytesBase=0L;var logEncodedBase=0L
         val metrics=timer.scheduleAtFixedRate({
             val now=System.nanoTime();val f=frames.get();val b=bytes.get()
             val seconds=(now-measuredAt)/1_000_000_000.0
@@ -227,6 +231,16 @@ class SessionController(
             if(!ended.get()&&seconds>0)BridgeStore.update(id){it.copy(frames=f,bytes=b,inputs=inputs.get(),audioBytes=audioBytes.get(),audioPackets=sound.received,audioUnsentPackets=sound.dropped,audioForwardedBytes=sound.forwardedBytes,microphoneBytes=sound.microphoneBytes,
                 sentFps=(f-measuredFrames)/seconds,sentMbps=(b-measuredBytes)*8/seconds/1_000_000,
                 encodedFps=(encoded.get()-measuredEncoded)/seconds,droppedFrames=dropped.get(),queueMs=queueMs.getAndSet(0),writeMs=writeMs.getAndSet(0),idrRequests=idr.get())}
+            if(++metricsTick>=5){
+                metricsTick=0
+                val logSecs=(now-logAtNanos)/1_000_000_000.0
+                if(!ended.get()&&logSecs>0&&(f>logFramesBase||encoded.get()>logEncodedBase))
+                    BridgeStore.log(id,"[carvex.video] fps="+((f-logFramesBase)/logSecs).toInt()+
+                        " encFps="+((encoded.get()-logEncodedBase)/logSecs).toInt()+
+                        " mbps="+((b-logBytesBase)*8/logSecs/1_000_000).toInt()+
+                        " frames="+f+" dropped="+dropped.get()+" idleRepeat="+idleRepeats.get())
+                logAtNanos=now;logFramesBase=f;logBytesBase=b;logEncodedBase=encoded.get()
+            }
             measuredAt=now;measuredFrames=f;measuredBytes=b;measuredEncoded=encoded.get()
         },1000,1000,TimeUnit.MILLISECONDS)
         fun failure(t:Throwable){if(attemptJob.isActive&&!ended.get()&&failed.complete(t)){
