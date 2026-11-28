@@ -198,7 +198,7 @@ class SessionController(
         // 依据见 StartGate 注释（5.2：WLAN absent 时发起 RFCOMM → 车机 11.3s 后 peer-rejected
         // 并 ACL_DISCONNECTED；WLAN 已在时 peer matched 只要 0.29/0.48s）。
         // 默认开"等就绪"、延时 0s，行为等价于原流程 + 一次就绪检查。
-        StartGate.await(context,id,o.target,fromHost)
+        StartGate.await(context,id,o.target,fromHost,BluetoothRoleGate.pendingInboundReady?.invoke()==true)
         val failed=CompletableDeferred<Throwable>()
         val attemptJob=currentCoroutineContext().job
         val sessionScope=CoroutineScope(currentCoroutineContext())
@@ -1302,6 +1302,12 @@ class SessionController(
             try{throw failed.await()}finally{firstFrameDeadline?.cancel(false)}
         } finally {
             ended.set(true)
+            // v121 可观测性：走到 finally 却没有任何 failure = attempt 是被取消的（宿主解绑 / 进程重建 /
+            // 外部 stop）。20144 现场（device-log (8)）有 5 场这样静默收场（7ccba5c0 19.4s、
+            // 5f140c10 3ms、0661ac08 18.3s…），日志里一条原因都没有，违反"没有日志等于没有代码"。
+            if(!failed.isCompleted){
+                BridgeStore.log(id,"[carvex.endevent] attempt cancelled without failure; host unbind/process restart likely")
+            }
             SessionWakeLock.release(id,"attempt ended")
             voiceToggle.close();startAudio.set(null);startSpeech.set(null);audioDemand.close();metrics.cancel(false);applyDynamicFps=null;applyBitrate=null;sendKey=null;carPlayAudioTestJob?.cancel();carPlayAudioTestJob=null;carWithAudioProbeJob?.cancel();carWithAudioProbeJob=null
             cleanup.close()

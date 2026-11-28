@@ -103,6 +103,7 @@ object WiapSourcePublisher {
         app.registerReceiver(stateReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
         BluetoothRoleGate.persistentSourceActive = { active() }
         BluetoothRoleGate.takePendingInbound = { takePending() }
+        BluetoothRoleGate.pendingInboundReady = { peekPending() }
         BridgeStore.log("", "Persistent WiAP source publisher started; waiting for Bluetooth")
         // BLE 拓扑观测挂在常驻入口：会话只有几秒，扫描/广播必须跨会话跑才能判阴性。
         runCatching { BleTopologyProbe.start(app) }
@@ -238,6 +239,13 @@ object WiapSourcePublisher {
         pendingInbound = null
         s?.takeIf { it.isConnected }
     }
+
+    /**
+     * v121：只读探测，不取走。start gate 用它判断"车机是不是已经在敲门了"——
+     * 20144 现场（device-log (8)）里每场都被 start_delay 5s 白烧，之后还要再等
+     * 车机重同步 7s，CarWith 的连接窗口只剩几秒。
+     */
+    fun peekPending(): Boolean = synchronized(pendingLock) { pendingInbound?.isConnected == true }
 
     /** 至少一条 WiAP Source 记录在线（可被 SDP 命中）。 */
     @Synchronized

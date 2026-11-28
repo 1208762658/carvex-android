@@ -26,6 +26,13 @@ object BluetoothRoleGate {
     @Volatile
     var takePendingInbound: (() -> BluetoothSocket?)? = null
 
+    /**
+     * 由 :app 注入：只读探测"车机入站 socket 是否已排队且仍然连着"，不取走。
+     * v121 用于 start gate —— 车机已经主动敲门时不能再按秒表空等 start_delay。
+     */
+    @Volatile
+    var pendingInboundReady: (() -> Boolean)? = null
+
     /** 常驻 WiAP Source 记录当前是否可被对端 SDP 搜索命中。 */
     fun sourcePublished(): Boolean = persistentSourceActive?.invoke() == true
 
@@ -33,5 +40,6 @@ object BluetoothRoleGate {
     fun resetForTest() {
         persistentSourceActive = null
         takePendingInbound = null
+        pendingInboundReady = null
     }
 }

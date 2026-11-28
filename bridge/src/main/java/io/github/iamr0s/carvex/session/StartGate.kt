@@ -106,12 +106,19 @@ internal object StartGate {
      * 在当前协程里等到可以发起连接。任何一项超时都放行（只记录），
      * 绝不让"门没开"变成"永远不连"。
      */
-    suspend fun await(context: Context, id: String, target: String, fromHost: Boolean) {
+    suspend fun await(context: Context, id: String, target: String, fromHost: Boolean, inboundReady: Boolean = false) {
         val delaySec = delaySeconds(context)
         if (delaySec > 0) {
-            BridgeStore.log(id, "start gate: delay ${delaySec}s before connecting (setting start_delay)")
-            val until = SystemClock.elapsedRealtime() + delaySec * 1000L
-            while (SystemClock.elapsedRealtime() < until) delay(POLL_MS)
+            if (inboundReady) {
+                // v121：车机已经自己连进来了（入站 socket 正排在 pending 里），再"静默等 N 秒"就是纯浪费。
+                // 20144 现场（device-log (8)，04:28–04:29）：每场 start_delay 5s + 5702 探路引起的
+                // 车机重同步 7s，才走到 media SETUP；CarWith 大约 19-20s 就解绑重来，于是永远差临门一脚。
+                BridgeStore.log(id, "[carvex.startgate] inbound socket queued; skip start_delay=${delaySec}s")
+            } else {
+                BridgeStore.log(id, "start gate: delay ${delaySec}s before connecting (setting start_delay)")
+                val until = SystemClock.elapsedRealtime() + delaySec * 1000L
+                while (SystemClock.elapsedRealtime() < until) delay(POLL_MS)
+            }
         }
         if (!gateEnabled(context)) {
             BridgeStore.log(id, "start gate: disabled; connecting immediately" +
