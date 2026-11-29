@@ -1004,11 +1004,27 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
         // 自己要收的属性），只发一次、失败只记日志，不动任何既有发送路径。
         // setprop carvex.np.ownArtworkSub=0 关闭。
         if(System.getProperty("carvex.np.ownArtworkSub")?.trim()!="0"){
+            // v132 只在 linkReady 处试了一次（20157 现场 ok=false：那一刻链路还在 2048 阶段，
+            // dispatch 闸门不放行 5000），等于订阅从未发出、车机自然不给号。v134 改成
+            // 后台重试到 CONTROL_READY 之后真正发出为止（最多 30 次 × 150ms），
+            // 成功一次即退出；失败只记日志，不触碰任何既有发送路径。
+            val g0=byteArrayOf(0,4,0,0x1a.toByte())
             runCatching{
-                val g0=byteArrayOf(0,4,0,0x1a.toByte())
-                val ok=runtime.send(NowPlayingUpdate.START,listOf(0 to g0))
-                log("[carvex.art] own artwork-only 0x5000 subscribe sent ok="+ok+" attr=0x1a group0=0004001a")
-            }.onFailure{log("[carvex.art] own artwork-only subscribe failed: "+(it.message?:it.javaClass.simpleName))}
+                val worker=Thread{
+                    var tries=0
+                    while(tries<30){
+                        tries++
+                        val ok=runCatching{runtime.send(NowPlayingUpdate.START,listOf(0 to g0))}.getOrDefault(false)
+                        if(ok){
+                            log("[carvex.art] own artwork-only 0x5000 subscribe sent ok=true tries="+tries+
+                                " attr=0x1a group0=0004001a");return@Thread
+                        }
+                        Thread.sleep(150)
+                    }
+                    log("[carvex.art] own artwork-only 0x5000 subscribe never dispatched after "+tries+" tries")
+                }
+                worker.isDaemon=true;worker.name="carvex-art-subscribe";worker.start()
+            }.onFailure{log("[carvex.art] own artwork-only subscribe spawn failed: "+(it.message?:it.javaClass.simpleName))}
         }
         NowPlayingUpdate.pendingSubscription?.let{
             // v96：先补自家 5000 订阅（闸门放行），再回放车机订阅并推默认态/快照。
