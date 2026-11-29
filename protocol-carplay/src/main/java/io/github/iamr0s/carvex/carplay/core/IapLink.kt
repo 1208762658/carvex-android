@@ -616,6 +616,31 @@ class IapLink(input:InputStream, private val output:OutputStream,
         armPendingSynAck(pending)
         return pending
     }
+    /** Caller holds writeLock. 把一次已完成协商的本地/对端参数提交为活动链路参数，
+     *  并最后发布 ready 标记。v131 起两处收尾共用它：收到对端纯 ACK（原有路径），
+     *  以及收到"对端正在重传"的 SYN+ACK（新增路径）。 */
+    private fun commitSynchronization(work:SynchronizationWork,budget:SynchronizationBudget,epoch:Long){
+        cancelPendingSynAck()
+        val local=work.local
+        val session=controlSession(local.sessions)
+        maxPacket=minOf(work.peer.maxPacket,localMaxTxFrameBytes)
+        receiveWindow=local.maxOutgoing;peerWindow=work.peer.maxOutgoing
+        noRetransmit=local.noRetransmit
+        retryMs=local.retryMs.toLong();retryCount=local.retries
+        ackTimeoutMs=local.ackMs.toLong();maxCumulativeAck=local.maxAcknowledgements
+        control=session.id;controlVersion=session.version
+        packetVersion=local.version;linkVersion=local.version
+        synchronized(ackLock){sentAck=receiveSeq;ackPending=false;ackTask?.cancel(false);ackTask=null}
+        negotiatedSynchronizationSchema=if(local.maxAcknowledgements==0)
+            SynchronizationSchema.LINK_SYNC_V1_IMMEDIATE_ACK else SynchronizationSchema.LINK_SYNC_V1_RELIABLE
+        generation++
+        // Publish the ready marker LAST, after all active fields.
+        // 先落会话表，再发 ready 标记：ready 之后读表的人一定能看到业务会话。
+        negotiatedSessions=local.sessions
+        negotiatedControlSession=session
+        synchronizedAtMs=System.nanoTime();log("iAP synchronized session="+control+" version="+controlVersion+" maxPacket="+maxPacket+
+            " proposals="+budget.proposals+" epoch="+epoch)
+    }
     private fun sameSynchronizationFrame(a:IapWire.Frame,b:IapWire.Frame):Boolean=
         a.flags==b.flags&&a.seq==b.seq&&a.ack==b.ack&&a.session==b.session&&a.payload.contentEquals(b.payload)
 
@@ -722,6 +747,26 @@ class IapLink(input:InputStream, private val output:OutputStream,
                 // 其它帧形态一律保持原来的 fail-closed，不做通用 ACK 容忍。
                 if(incomingFrame.flags and 0x80!=0&&incomingFrame.session==0&&incomingFrame.payload.isNotEmpty()){
                     val ackGap=(pending.frame.seq-incomingFrame.ack) and 255
+                    if(ackGap>=1&&System.getProperty("carvex.iap.acceptOnGap")?.trim()!="0"){
+                        // v131(20156)：20155 现场 8328eb9a —— RECORD 后 0.18 秒进重协商，
+                        // 车机 1 秒内没确认 proposal#1（SYNACK retransmit #1 reason=timer），
+                        // 之后以 ~30ms 节奏连发 SYN（seq 14→21），ack 始终落后我们 1–2 帧；
+                        // 我们每帧都换新 PSN，0.4 秒内 7 个提案，双方互相追赶，车机 06:12:25.150
+                        // 直接关控制通道（EOF Truncated 0/2），RECORD 到断只活了 1.4 秒。
+                        // 成功场一律 gap=0 且 20–110ms 完成，不走这里；只有"对端在重传"这一支
+                        // 改为接受它这次的 SYN、落表、回一个纯 ACK 收尾，终止互相抬 PSN。
+                        log("[carvex.iap] renegotiation SYN ACK seq="+incomingFrame.seq+" ack="+incomingFrame.ack+
+                            " pendingSeq="+pending.frame.seq+" gap="+ackGap+" peer retransmitting -> accept and complete")
+                        val next=negotiateSynchronization(synchronization(incomingFrame.payload),work)
+                        synchronized(writeLock){
+                            check(!closed.get()&&pendingSynAck===pending&&synchronizationEpoch==handshakeEpoch)
+                            receiveSeq=incomingFrame.seq
+                            commitSynchronization(next,budget,handshakeEpoch)
+                            sendSeq=(sendSeq+1) and 255
+                            write(IapWire.Frame(0x40,sendSeq,receiveSeq,0,byteArrayOf()))
+                        }
+                        return
+                    }
                     log("iAP renegotiation SYN ACK seq="+incomingFrame.seq+" ack="+incomingFrame.ack+
                         " pendingSeq="+pending.frame.seq+" gap="+ackGap+" (ack mismatch tolerated)")
                     if(ackGap>=2){
@@ -753,26 +798,7 @@ class IapLink(input:InputStream, private val output:OutputStream,
                     incomingFrame.payload.isEmpty()&&incomingFrame.seq==accepted.seq){"SYNC_CONFIRMATION_INVALID"}
                 synchronized(writeLock){
                     check(!closed.get()&&pendingSynAck===pending&&synchronizationEpoch==handshakeEpoch)
-                    cancelPendingSynAck()
-                    val local=work.local
-                    val session=controlSession(local.sessions)
-                    maxPacket=minOf(work.peer.maxPacket,localMaxTxFrameBytes)
-                    receiveWindow=local.maxOutgoing;peerWindow=work.peer.maxOutgoing
-                    noRetransmit=local.noRetransmit
-                    retryMs=local.retryMs.toLong();retryCount=local.retries
-                    ackTimeoutMs=local.ackMs.toLong();maxCumulativeAck=local.maxAcknowledgements
-                    control=session.id;controlVersion=session.version
-                    packetVersion=local.version;linkVersion=local.version
-                    synchronized(ackLock){sentAck=receiveSeq;ackPending=false;ackTask?.cancel(false);ackTask=null}
-                    negotiatedSynchronizationSchema=if(local.maxAcknowledgements==0)
-                        SynchronizationSchema.LINK_SYNC_V1_IMMEDIATE_ACK else SynchronizationSchema.LINK_SYNC_V1_RELIABLE
-                    generation++
-                    // Publish the ready marker LAST, after all active fields.
-                    // 先落会话表，再发 ready 标记：ready 之后读表的人一定能看到业务会话。
-                    negotiatedSessions=local.sessions
-                    negotiatedControlSession=session
-                    synchronizedAtMs=System.nanoTime();log("iAP synchronized session="+control+" version="+controlVersion+" maxPacket="+maxPacket+
-                        " proposals="+budget.proposals+" epoch="+handshakeEpoch)
+                    commitSynchronization(work,budget,handshakeEpoch)
                 }
                 return
             }
