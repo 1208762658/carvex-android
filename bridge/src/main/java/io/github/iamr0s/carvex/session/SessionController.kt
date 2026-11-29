@@ -222,6 +222,8 @@ class SessionController(
         val idleRepeats=AtomicLong();val idleRepeatFailures=AtomicLong()
         // v124：编码器引用上移到 metrics 之前：5 秒日志要读策略当前档位，Kotlin 局部变量不能前向引用。
         var video:VideoEncoder?=null
+        /** 协商出的帧率上限。动态帧率请求的 clamp 用它当天花板。 */
+        val negotiatedFpsNow=AtomicInteger(60)
         var measuredAt=System.nanoTime();var measuredFrames=0L;var measuredBytes=0L;var measuredEncoded=0L
         // v122：实时帧率也要落盘。20145 那次"唯一次无感成功"的现场里，frames/encoded 每秒只进了
         // UI state，disk 上一行都没有，于是"感觉只有 30 帧"没法证实也没法证伪。
@@ -238,12 +240,19 @@ class SessionController(
             if(++metricsTick>=5){
                 metricsTick=0
                 val logSecs=(now-logAtNanos)/1_000_000_000.0
-                if(!ended.get()&&logSecs>0&&(f>logFramesBase||encoded.get()>logEncodedBase))
+                if(!ended.get()&&logSecs>0&&(f>logFramesBase||encoded.get()>logEncodedBase)){
+                    // v125：encFps 只说明编码器吐了多少帧，源静止时它靠 repeat-previous-frame 自己补。
+                    // src 才是源真正提交的 buffer 率，是"60 帧的观感 vs 30 帧内容"的唯一判据。
+                    val st=video?.takeFrontStats()
                     BridgeStore.log(id,"[carvex.video] fps="+((f-logFramesBase)/logSecs).toInt()+
                         " encFps="+((encoded.get()-logEncodedBase)/logSecs).toInt()+
+                        " srcFps="+(if(st!=null)(st[0]/logSecs).toInt() else -1)+
+                        " blitFps="+(if(st!=null)(st[1]/logSecs).toInt() else -1)+
+                        " drained="+(st?.get(2)?:0L)+" repeat="+(st?.get(3)?:0L)+
                         " mbps="+((b-logBytesBase)*8/logSecs/1_000_000).toInt()+
                         " policy="+(video?.policyBitrate?.toString()?:"-")+" frames="+f+" dropped="+dropped.get()+
                         " idleRepeat="+idleRepeats.get())
+                }
                 // v124：音频落盘。"偶尔卡一下"只有这里能判死：丢块（发送被阻塞）还是
                 // 重采样器重建（源节奏抖）还是都不是（网络重传）。received 不动时不出行，
                 // 保证没有音频的会话不刷屏。
@@ -541,9 +550,20 @@ class SessionController(
             override fun fps(value:Int){
                 if(!ended.get()){
                     if(value<=0){BridgeStore.log(id,"${"Invalid host FPS request ignored: "}${value}");return}
-                    BridgeStore.log(id,"${"Dynamic FPS requested="}${value}")
-                    pendingHostFps.set(value)
-                    applyDynamicFps?.invoke(value)
+                    // v125：20149 日志（1633d960，04:06:12–04:06:49）里车机每隔 1–2 秒在 30 与 60
+                    // 之间来回拨 carlife_dynamic_params，我们每次都照办，于是输出帧率被自己砍到
+                    // 21–37 —— 这就是"看着 30 帧"的直接来源。默认给一个下限（= 协商值），
+                    // 低于它的下拨只记日志、不施加；carvex.video.fpsFloor 可显式回退到旧行为。
+                    val floor=runCatching{System.getProperty("carvex.video.fpsFloor")?.trim()?.toIntOrNull()}
+                        .getOrNull()?.takeIf{it>0}?:60
+                    val cap=negotiatedFpsNow.get()
+                    val effective=if(floor>cap)cap else maxOf(value,floor)
+                    if(effective!=value)
+                        BridgeStore.log(id,"[carvex.fps] host requested="+value+" applied="+effective+
+                            " floor="+floor+" cap="+cap+"; lowering ignored to hold the frame rate")
+                    else BridgeStore.log(id,"${"Dynamic FPS requested="}${value}")
+                    pendingHostFps.set(effective)
+                    applyDynamicFps?.invoke(effective)
                 }
             }
         }));host=h;audio.bindHost(h)
@@ -1005,6 +1025,7 @@ class SessionController(
                 val fpsLimit=if(fpsCap!=null&&fpsCap<negotiatedFpsLimit)fpsCap else negotiatedFpsLimit
                 val supported=VideoEncoder.supportedFps(format)
                 val fps=requireNotNull(supported(hostWidth,hostHeight,fpsLimit)){"No supported initial FPS"}
+                negotiatedFpsNow.set(fps)
                 BridgeStore.log(id,"Video limits: receiverFPS="+receiverFps+" hostFpsHint="+hostFpsHint+
                     " negotiated="+negotiatedFpsLimit+" cap="+fpsCap+" chosen="+fps)
                 // 码率：取双方候选里的**最高**；车机建议若基于更大的画布，先按像素比缩到实际编码尺寸。

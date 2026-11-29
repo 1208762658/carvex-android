@@ -116,6 +116,8 @@ class VideoEncoder(val width:Int,val height:Int,fps:Int,bitrate:Int,hostFormat:B
     val initialBitrate:Int
     /** v124：策略当前档位（只读）。用于把"预算"和"实际被压到的码率"分开看。 */
     val policyBitrate:Int get()=ratePolicy.currentRate
+    /** v125：源侧帧统计 [提交, 已 blit, 被节流消费, 静止重发]。读一次即清零，按日志窗口对齐。 */
+    fun takeFrontStats():LongArray?=front?.takeStats()
     val encoderName:String get()=codec.name
     val hardwareAccelerated:Boolean get()=codec.codecInfo.isHardwareAccelerated
     @Volatile private var bitrateSupported=true

@@ -17,6 +17,7 @@ import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /** Front surface between the picture source and the encoder input surface.
  *
@@ -53,10 +54,18 @@ class EncoderFrontSurface private constructor(
     @Volatile private var minIntervalNs=0L
     /** When a frame actually reached the codec; read and written on the GL thread only. */
     private var lastBlitNs=0L
+    /* v125：源侧计数。encFps 只能证明编码器吐了多少帧 —— 源不动时它靠 repeat-previous-frame
+     * 自己补，所以"60 帧"里可能一半是重复帧。这几个数才是源真正提交了多少 buffer。 */
+    private val framesIn=AtomicLong()      // onFrameAvailable 回调次数 = 源提交率
+    private val framesDrawn=AtomicLong()    // 真正 blit 进编码器的次数
+    private val framesDrained=AtomicLong()  // 被 minInterval 节流消费掉的次数
+    private val repeats=AtomicLong()        // 静止画面重发的次数
+    fun takeStats():LongArray=longArrayOf(framesIn.getAndSet(0),framesDrawn.getAndSet(0),
+        framesDrained.getAndSet(0),repeats.getAndSet(0))
 
     /** Submits the newest frame again. The picture did not change, so the codec codes it as a skip
      *  P frame; that small repeat is what keeps a still source producing media packets. */
-    fun repeat(){schedule(::draw)}
+    fun repeat(){repeats.incrementAndGet();schedule(::draw)}
 
     private fun schedule(work:()->Unit){if(!closed.get()&&pending.compareAndSet(false,true))handler.post(work)}
 
@@ -89,6 +98,7 @@ class EncoderFrontSurface private constructor(
             GLES20.glEnableVertexAttribArray(1)
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP,0,4)
             EGL14.eglSwapBuffers(display,window)
+            framesDrawn.incrementAndGet()
             lastBlitNs=System.nanoTime()
         }catch(t:Throwable){
             // Reported once: a failing blit would otherwise repeat every heartbeat interval.
@@ -242,6 +252,7 @@ class EncoderFrontSurface private constructor(
     }
 
     private fun markFresh(){
+        framesIn.incrementAndGet()
         fresh.set(true)
         // A repeat request is never throttled - it happens once a second and is what keeps a still
         // picture alive. Real submissions are: one arriving faster than the requested rate is consumed
@@ -263,6 +274,7 @@ class EncoderFrontSurface private constructor(
         try {
             if(!EGL14.eglMakeCurrent(display,window,window,context))return
             if(fresh.getAndSet(false))texture.updateTexImage()
+            framesDrained.incrementAndGet()
         }catch(t:Throwable){
             if(drawFailure.compareAndSet(false,true))log("front-surface-draw-failed")
         }
