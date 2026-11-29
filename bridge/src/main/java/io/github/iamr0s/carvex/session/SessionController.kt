@@ -931,7 +931,18 @@ class SessionController(
             // 跳过 attach；但旧 route 选择只按 hasHandoffRoute 判 PIPELINE → prepareNetwork 触碰
             // 已 retired 上下文崩 "Network handoff context retired"（配对后连不上的根因之一）。
             // route 选择必须与上下文有效性一致：context 无效 → DIRECT 直连 + Bonjour，不再触碰 handoff。
-            val contextValid=hasHandoffRoute&&link.generation==handoffGeneration&&link.linkEpoch==handoffEpoch
+            // v127：866F 上 PIPELINE 三次实测 3/3 死在 source-link-restart（a016e4ab 2.7s、
+            // ef7cbfb8 5.3s、3f9238c2 2.8s）——一进 prepareNetwork 触碰 handoff 上下文，车机
+            // 立刻重同步整条 iAP 链路。DIRECT 才是能走到 SETUP/RECORD 的那条路，默认关掉
+            // pipeline；setprop carvex.handoff.pipeline=1 可回退旧行为。
+            val pipelineOn=runCatching{
+                val raw=System.getProperty("carvex.handoff.pipeline")?.trim()
+                    ?:(Class.forName("android.os.SystemProperties")
+                        .getMethod("get",String::class.java,String::class.java)
+                        .invoke(null,"carvex.handoff.pipeline","0") as? String)?.trim()
+                raw=="1"
+            }.getOrElse{false}
+            val contextValid=pipelineOn&&hasHandoffRoute&&link.generation==handoffGeneration&&link.linkEpoch==handoffEpoch
             val networkReady=if(contextValid){
                 BridgeStore.log(id,"VW-866F route chosen: PIPELINE (handoff route active)")
                 runner.prepareNetwork(bootstrap,networkHandoff){configuration->
@@ -940,7 +951,11 @@ class SessionController(
             }else{
                 // 866F quirk：handoff 上下文已作废/未就绪。Wi-Fi 配置由 Identify 参数直接给出，
                 // 走直连 + Bonjour 发现，不触碰已作废的 handoff 上下文。
-                BridgeStore.log(id,"866F quirk: handoff context unavailable (superseded/retired); direct network join + Bonjour discovery")
+                if(!pipelineOn&&hasHandoffRoute){
+                    BridgeStore.log(id,"[carvex.handoff] pipeline skipped by v127 (3/3 died on source-link-restart); contextValidButUnused route=DIRECT gen="+link.generation+" epoch="+link.linkEpoch)
+                }else{
+                    BridgeStore.log(id,"866F quirk: handoff context unavailable (superseded/retired); direct network join + Bonjour discovery")
+                }
                 BridgeStore.log(id,"VW-866F route chosen: DIRECT (context superseded)")
                 runner.prepareNetworkDirect(bootstrap){configuration->
                     phase(Stage.WIFI,45000){runner.openNetwork(configuration,::failure)}
