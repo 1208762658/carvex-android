@@ -82,11 +82,37 @@ object WiapSourcePublisher {
     @Volatile private var pendingInbound: BluetoothSocket? = null
     private val pendingLock = Any()
 
+    /** v126：记录注册的补齐器。
+     *  20150 日志（1633d960，04:06:59–04:07:03）：断开后系统蓝牙 OFF→ON，进程在 OFF 期间重启，
+     *  ensureActive 读到 "Bluetooth off" 就返回了；等车机在 04:07:02 建立 ACL 时，sdp 里三条记录
+     *  一条都没注册，车机查完服务 0.7 秒后自己断开 —— 这就是"连上马上断"。
+     *  这里只做一件事：蓝牙没就绪时按 250ms 短间隔补注册（最多 6 秒），不碰蓝牙开关本身。 */
+    private val RETRY_MAX = 24
+    private val RETRY_DELAY_MS = 250L
+    private val retryCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val retryExec = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "wiap-record-retry").apply { isDaemon = true }
+    }
+
+    private fun scheduleRetry(app: Context) {
+        if (retryCount.get() >= RETRY_MAX) {
+            BridgeStore.log("", "[carvex.sdp] record re-arm gave up after " + RETRY_MAX + " tries; waiting for the next Bluetooth event")
+            return
+        }
+        retryCount.incrementAndGet()
+        runCatching {
+            retryExec.schedule({ ensureActive(app) }, RETRY_DELAY_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }.onFailure {
+            BridgeStore.log("", "[carvex.sdp] record re-arm schedule failed: " + it.message)
+        }
+    }
+
     private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
                 BluetoothAdapter.STATE_ON -> {
                     BridgeStore.log("", "Persistent WiAP source: Bluetooth ON, (re)registering records")
+                    retryCount.set(0)
                     ensureActive(context)
                 }
                 BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF ->
@@ -120,10 +146,18 @@ object WiapSourcePublisher {
      */
     @Synchronized
     fun ensureActive(context: Context) {
-        if (legacySocket != null && v2Socket != null && sppSocket != null) return
+        val app = context.applicationContext
+        if (legacySocket != null && v2Socket != null && sppSocket != null) {
+            if (retryCount.get() > 0) {
+                BridgeStore.log("", "[carvex.sdp] all three records active after " + retryCount.get() + " re-arm tries")
+                retryCount.set(0)
+            }
+            return
+        }
         val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
         if (adapter == null || !adapter.isEnabled) {
-            BridgeStore.log("", "Persistent WiAP source inactive: Bluetooth off")
+            BridgeStore.log("", "Persistent WiAP source inactive: Bluetooth off; re-arming in " + RETRY_DELAY_MS + "ms")
+            scheduleRetry(app)
             return
         }
         if (!Permissions.granted(context)) {
@@ -161,6 +195,7 @@ object WiapSourcePublisher {
                 BridgeStore.log("", "[carvex.sdp] SPP (1101) registration failed: ${it.message}")
             }.getOrNull()
         }
+        if (legacySocket == null || v2Socket == null || sppSocket == null) scheduleRetry(app)
     }
 
     /**
@@ -265,6 +300,7 @@ object WiapSourcePublisher {
             pendingInbound?.let { runCatching { it.close() } }
             pendingInbound = null
         }
+        retryCount.set(0)
         BridgeStore.log("", "Persistent WiAP source publication released ($reason)")
     }
 }

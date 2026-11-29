@@ -134,6 +134,13 @@ object BleTopologyProbe {
                         (intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE))?.name
                     }.getOrNull()
                     log("acl event action=" + action.substringAfterLast('.') + " peer=" + (name ?: "<none>"))
+                    // v126：车机建立 ACL 就说明蓝牙栈已经就绪，这是最可靠的"可以注册记录"的信号。
+                    // 20150 现场里正是这个窗口记录没注册，车机查不到服务 0.7 秒后断开。
+                    if (action == BluetoothDevice.ACTION_ACL_CONNECTED) {
+                        runCatching { WiapSourcePublisher.ensureActive(app) }
+                            .onSuccess { log("acl connected: WiAP records re-armed on the car's knock") }
+                            .onFailure { log("acl connected: record re-arm failed " + it.javaClass.simpleName) }
+                    }
                     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
                     scope.launch {
                         val manager = app.getSystemService(BluetoothManager::class.java) ?: return@launch
