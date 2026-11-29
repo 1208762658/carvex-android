@@ -1004,7 +1004,26 @@ class IapLink(input:InputStream, private val output:OutputStream,
             // 先分类、再解析：载荷也可能是 iAP1 风格的 lingo 包，TLV 解析器吃不下它 ——
             // 之前正好是在这里抛异常，把整条 iAP 链路一起带下去。
             val lingo=IapMessageRouter.lingoMessage(body)
+            val parseStart=System.nanoTime()
             val command:IapCommand=if(lingo!=null)IapCommand.Lingo(id,lingo)else IapCommand.Fields(id,IapWire.parseFieldList(body))
+            // v130(20155)：封面发号全量观测。固件里 0x1a 是车机（accessory）用
+            // iAP2FileTransferAllocateBufferID 建槽后自己塞进消息的参数，所以"号"只会出现在
+            // 车机发来的某条 CSM 里；此前我们只解析 5000/5001/5003 三种形态，若车机把号塞在
+            // 别的 id（或我们解析失败的组结构）里就完全隐形。这里在唯一解析点整条 dump：
+            // id / 参数组 / 子参数 id / 载荷长度 / 载荷 hex / 解析耗时。只观察，不动任何发送。
+            // setprop carvex.art.dump=0 关闭。
+            if(System.getProperty("carvex.art.dump")?.trim()!="0"){
+                val detail=(command.fields?.ordered?:emptyList()).joinToString(" ") {g->
+                    val inner=runCatching{IapWire.parseFieldList(g.second)}.getOrNull()
+                    "g"+String.format("%02x",g.first)+
+                        (if(inner==null)"[raw:"+g.second.joinToString(""){b->String.format("%02x",b)}+"]"
+                         else "["+inner.ordered.joinToString(","){f->
+                             String.format("%02x:%d:%s",f.first,f.second.size,f.second.joinToString(""){b->String.format("%02x",b)})}+"]")
+                }.ifEmpty{"-none-"}
+                log("[carvex.art.inbound] id=0x"+id.toString(16)+" bytes="+body.size+
+                    " parsedUs="+(System.nanoTime()-parseStart)/1000+" fields="+detail+
+                    " body="+body.joinToString(""){b->String.format("%02x",b)})
+            }
             require(incoming.offer(command)) { "iAP command queue overflow" }; at+=n
         }
         require(all.size-at<=65535)
