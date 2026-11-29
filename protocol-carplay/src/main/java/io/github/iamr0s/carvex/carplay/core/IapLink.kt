@@ -671,6 +671,12 @@ class IapLink(input:InputStream, private val output:OutputStream,
         var accepted=awaitPeerSynchronization(firstFrame)
         val handshakeEpoch=synchronizationEpoch
         var work=negotiateSynchronization(synchronization(accepted.payload))
+        // v129：重协商死循环闸。20153 现场（afb823fb，05:29:52–54，息屏自动连上后）里，
+        // 车机 0xC0 的 seq 每帧 +1、ack 只慢慢追 63→68，我方每收一帧就换一个新 PSN 造提案，
+        // 0.26 秒内连发 #2..#10，双方都追不上对方的 ack，车机 05:29:54.992 直接关控制通道
+        // （EOF Truncated 0/2，RECORD 后 2.84 秒）。这里只做一件事：当对端 ack 连续两次
+        // 落后我方 PSN 时，不再抬 PSN，原样重传当前提案，让对端的 ack 有机会追上来。
+        var staleAck=0
         try{
             var pending=synchronized(writeLock){proposeSynchronization(accepted,work,handshakeEpoch,budget,sendSeq)}
             while(true){
@@ -715,8 +721,18 @@ class IapLink(input:InputStream, private val output:OutputStream,
                 // 用它的表继续协商比按 seq 判死更接近车机的真实意图；
                 // 其它帧形态一律保持原来的 fail-closed，不做通用 ACK 容忍。
                 if(incomingFrame.flags and 0x80!=0&&incomingFrame.session==0&&incomingFrame.payload.isNotEmpty()){
+                    val ackGap=(pending.frame.seq-incomingFrame.ack) and 255
                     log("iAP renegotiation SYN ACK seq="+incomingFrame.seq+" ack="+incomingFrame.ack+
-                        " pendingSeq="+pending.frame.seq+" (ack mismatch tolerated)")
+                        " pendingSeq="+pending.frame.seq+" gap="+ackGap+" (ack mismatch tolerated)")
+                    if(ackGap>=2){
+                        staleAck++
+                        if(staleAck>=2){
+                            log("iAP renegotiation stalled staleAck="+staleAck+
+                                "; resending the same proposal seq="+pending.frame.seq+" instead of raising PSN")
+                            synchronized(writeLock){resendPendingSynAck(pending,"stalled renegotiation")}
+                            continue
+                        }
+                    }else staleAck=0
                 }else{
                     require(incomingFrame.flags and 0x40!=0&&incomingFrame.ack==pending.frame.seq){"Unassociated SYN ACK"}
                 }
