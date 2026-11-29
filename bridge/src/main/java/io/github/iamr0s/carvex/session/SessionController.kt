@@ -411,19 +411,22 @@ class SessionController(
                 // pair confirms it. Reject values outside the wire range instead of truncating.
                 // CarWith 不给 persistentId，我们也就一直发 0——整段会话里车机看到的
                 // 永远是"同一个媒体项"。封面是按媒体项缓存/取回的，若它按 persistentId 记忆
-                // "这一项没有图"，后面的封面再成功也只有文字会变。这里按歌名+艺人派生一个
-                // 稳定 64 位 ID（同一首歌恒定，换歌即换），让每个媒体项有独立身份。
+                // "这一项没有图"，后面的封面再成功也只有文字会变。
+                // v128：派生不再吃 song。歌词模式把歌词行写进 song（title），每 2~4 秒一变，
+                // 只要 title 参与派生，封面就永远挂在一个已被重建掉的媒体项上。改用艺人 + 时长：
+                // 同一首歌恒定，换歌才换。歌词仍走 title 槽位，仪表照旧滚动。
                 val titleText=NowPlayingUpdate.textOrNull(info.song)
                 val artistText=NowPlayingUpdate.textOrNull(info.artist)
+                val durationKey=info.duration.takeIf{it in 1..0xffffffffL}?:-1L
                 val derivedId=java.security.MessageDigest.getInstance("SHA-256")
-                    .digest((titleText.orEmpty()+"\u0000"+artistText.orEmpty()).toByteArray())
+                    .digest((artistText.orEmpty()+"\u0000"+durationKey).toByteArray())
                     .let{ java.nio.ByteBuffer.wrap(it).long and 0x7fffffffffffffffL }
                 val track=NowPlayingUpdate.Track(
                     title=titleText,artist=artistText,
                     durationMs=info.duration.takeIf{it in 1..0xffffffffL},
                     queueIndex=info.index.toLong().takeIf{it>=0},queueCount=info.playlistSize.toLong().takeIf{it>0},
                     persistentId=derivedId)
-                BridgeStore.log(id,"nowplaying persistentId="+derivedId+" title="+(titleText?:""))
+                BridgeStore.log(id,"[carvex.artwork] nowplaying persistentId="+derivedId+" basis=artist+duration artist="+(artistText?:"")+" duration="+durationKey+" title="+(titleText?:""))
                 latestMusic.set(track)
                 scope.launch(Dispatchers.IO){
                     runCatching{deliverMusic()}
