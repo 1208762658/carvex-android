@@ -182,7 +182,8 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
             log("[carvex.np] own 0x5000 subscribe send failed: "+(it.message?:it.javaClass.simpleName));false
         }
         log("[carvex.np] own 0x5000 subscribe mirrored groups="+fields.ordered.size+
-            " attrsGate=0x1a result="+ok)
+            " attrsGate=0x1a result="+ok+" tx="+fields.ordered.joinToString("|"){
+                String.format("%02x:",it.first)+it.second.joinToString(""){b->String.format("%02x",b)} })
     }
     private fun emitRuntime(bytes:ByteArray):Boolean{
         if(stopping||!options.experiment)return false
@@ -990,6 +991,19 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
         // 链路已可用于上行消息：打开 Now Playing 发布器，并把识别阶段暂存的 5000 订阅补上，
         // 否则车机的订阅在 Bootstrap 里被当未知命令丢弃，之后永远不会收到 5001。
         nowPlayingPublisher.linkReady(true)
+        // v132(20157)：封面动工第一步。固件 __isSubscribingForMediaItemAttribute（0x1000815ac）
+        // 的判定是 "会话订阅表里有没有 0x1a"（x1=0/x3=0x1a 调 containsAttribute），
+        // 此前我们只"镜像"车机自己发来的 5000（v96），镜像成功也不足以让它建槽发号。
+        // 这里补一条只列 0x1a 的自家 0x5000 订阅（iAP2 里 5000 是双向的，每端各自声明
+        // 自己要收的属性），只发一次、失败只记日志，不动任何既有发送路径。
+        // setprop carvex.np.ownArtworkSub=0 关闭。
+        if(System.getProperty("carvex.np.ownArtworkSub")?.trim()!="0"){
+            runCatching{
+                val g0=byteArrayOf(0,4,0,0x1a.toByte())
+                val ok=runtime.send(NowPlayingUpdate.START,listOf(0 to g0))
+                log("[carvex.art] own artwork-only 0x5000 subscribe sent ok="+ok+" attr=0x1a group0=0004001a")
+            }.onFailure{log("[carvex.art] own artwork-only subscribe failed: "+(it.message?:it.javaClass.simpleName))}
+        }
         NowPlayingUpdate.pendingSubscription?.let{
             // v96：先补自家 5000 订阅（闸门放行），再回放车机订阅并推默认态/快照。
             sendOwnNowPlayingSubscribe(it)
