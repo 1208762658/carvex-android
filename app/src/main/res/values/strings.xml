@@ -170,4 +170,6 @@
     <string name="experimental_auth">实验认证</string>
     <string name="experimental_auth_supporting">使用实验连接流程，保留本次挑战签名、配对签名与加密数据校验；不代表已通过正式证书链认证。</string>
     <string name="airplay_security_automatic">安全流程由程序按内部支持配置自动选择；缺少适用配置或认证材料时会说明原因。</string>
+    <string name="settings_log_capture">Capture runtime logs</string>
+    <string name="settings_log_capture_supporting">When off, nothing is collected or written to disk. Connection and casting keep working, and logs stay silent until you turn it back on.</string>
 </resources>

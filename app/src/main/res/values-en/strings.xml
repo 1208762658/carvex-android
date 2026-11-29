@@ -170,4 +170,6 @@
     <string name="experimental_auth">Experimental authentication</string>
     <string name="experimental_auth_supporting">Uses the experimental connection flow while verifying challenge signatures, pairing signatures and encrypted data. Production certificate-chain trust is not established.</string>
     <string name="airplay_security_automatic">Security is selected automatically from supported internal profiles. Missing profiles or authentication material are reported when connecting.</string>
+    <string name="settings_log_capture">Capture runtime logs</string>
+    <string name="settings_log_capture_supporting">When off, nothing is collected or written to disk. Connection and casting keep working, and logs stay silent until you turn it back on.</string>
 </resources>

@@ -236,6 +236,13 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(settings = it.settings.copy(experimentalAuth = enabled)) }
     }
 
+    /** 日志监听开关。先落一条标记再关闸，否则关闭后这条自己也被丢弃、无从判断何时恢复过。 */
+    fun updateLogCapture(enabled: Boolean) {
+        if (enabled == BridgeStore.options.value.logCapture) return
+        BridgeStore.log("ui", "logCapture=$enabled (requested by settings)")
+        BridgeStore.configure(BridgeStore.options.value.copy(logCapture = enabled))
+    }
+
     fun readPhoneMacWithShizuku() {
         viewModelScope.launch {
             if (!ShizukuBluetoothMac.available()) {

@@ -52,7 +52,10 @@ data class Options(val appearance:Appearance=Appearance.SYSTEM,val color:Int=DEF
                    val experiment:Boolean=false,val deviceName:String="",val bindNetwork:Boolean=true,val frontSurface:Boolean=false,
                    /** 「主动连接」：本端主动发起（关掉 = 只做被连接方，等价于原来的 listen=true）。
                     *  默认开：绝大多数用户是从本应用点一台车机去连，而不是等车机来找。 */
-                   val autoConnect:Boolean=true){
+                   val autoConnect:Boolean=true,
+                   /** 日志监听开关：关掉后 [BridgeStore.log] 立即返回，既不进 UI 流也不写盘，
+                    *  用于长期跑车时避免日志刷屏带来的 IO 与 Compose 重组开销。默认开。 */
+                   val logCapture:Boolean=true){
     /**
      * Name presented to the CarPlay receiver.
      *
@@ -177,7 +180,8 @@ object BridgeStore {
             p.getString("target",default.target)?:"",savedMac,p.getBoolean("listen",default.listen),p.getInt("retryIntervalSeconds",default.retryIntervalSeconds),
             p.getInt("dpi",default.dpi),p.getBoolean("experiment",default.experiment),
             p.getString("deviceName",default.deviceName)?:"",p.getBoolean("bindNetwork",default.bindNetwork),p.getBoolean("frontSurface",default.frontSurface),
-            p.getBoolean("autoConnect",default.autoConnect))
+            p.getBoolean("autoConnect",default.autoConnect),p.getBoolean("logCapture",default.logCapture))
+        captureLogs=optionState.value.logCapture
         scope.launch {
             val f=File(context.filesDir,"diagnostic.log")
             val saved=synchronized(logFileLock){
@@ -236,12 +240,13 @@ object BridgeStore {
         val mac = o.phoneMac.trim().uppercase()
         val normalized=o.copy(deviceName=name,listen=!o.autoConnect,phoneMac=mac)
         optionState.value=normalized
+        captureLogs=normalized.logCapture
         RetiredAudioSettingsMigration.removeFrom(context.getSharedPreferences("options",Context.MODE_PRIVATE).edit())
             .putInt("appearance",normalized.appearance.ordinal).putInt("color",normalized.color).putString("target",normalized.target)
             .putString("phoneMac",mac).putBoolean("listen",normalized.listen).putInt("retryIntervalSeconds",normalized.retryIntervalSeconds)
             .putInt("dpi",normalized.dpi).putBoolean("experiment",normalized.experiment)
             .putString("deviceName",name).putBoolean("bindNetwork",normalized.bindNetwork).putBoolean("frontSurface",normalized.frontSurface)
-            .putBoolean("autoConnect",normalized.autoConnect)
+            .putBoolean("autoConnect",normalized.autoConnect).putBoolean("logCapture",normalized.logCapture)
             .remove("pairingPin").remove("airPlaySecurity").apply()
     }
     @Synchronized fun update(id:String,transform:(SessionState)->SessionState){if(mutable.value.id==id)mutable.value=transform(mutable.value)}
@@ -252,7 +257,11 @@ object BridgeStore {
     @Synchronized fun idle(){mutable.value=SessionState()}
     fun redact(s:String):String = s.replace(Regex("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}"),"**:**:**:**:**:**")
         .replace(Regex("(?i)(password|psk|seed|secret|ssid|pairingPin|setupCode)\\s*[:=]\\s*[^,\\s]+"),"$1=<redacted>").take(500)
+    /** 日志监听总闸。关掉时 log() 第一行就返回：不拼字符串、不进 StateFlow、不写盘。
+     *  这是"防日志刷屏开销"的唯一开关，任何日志路径都从这里收口。 */
+    @Volatile var captureLogs:Boolean=true
     @Synchronized fun log(id:String,message:String){
+        if(!captureLogs)return
         if(DiagnosticNoise.drop(message))return
         val line=Instant.now().toString()+" ["+id+"] "+redact(message)
         if(id==mutable.value.id){

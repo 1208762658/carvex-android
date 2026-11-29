@@ -1,5 +1,6 @@
 package io.github.iamr0s.carvex.ui.page
 
+import io.github.iamr0s.carvex.sessioncore.BridgeStore
 import io.github.iamr0s.carvex.ui.component.*
 import io.github.iamr0s.carvex.ui.model.*
 import io.github.iamr0s.carvex.ui.screen.Nav
@@ -134,6 +135,17 @@ fun SettingsPage(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
             Text(stringResource(R.string.airplay_security_automatic), modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall)
+            var logCapture by remember { mutableStateOf(BridgeStore.options.value.logCapture) }
+            SwitchRow(stringResource(R.string.settings_log_capture), logCapture) { v ->
+                logCapture = v
+                vm.updateLogCapture(v)
+            }
+            Text(
+                stringResource(R.string.settings_log_capture_supporting),
+                style = MaterialTheme.typography.bodySmall,
+                color = cs.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
             SwitchRow(stringResource(R.string.settings_auto_reconnect), s.autoReconnect) { v ->
                 vm.updateSettings("auto_reconnect=$v") { it.copy(autoReconnect = v) }
             }
