@@ -190,8 +190,14 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
         tunnel?.let{return it.send(bytes)}
         return runtimeOutput.trySend(bytes).isSuccess
     }
+    /** v133：iAP 重同步是否已落表。RECORD 后车机必做一次 65535 重同步，
+     *  若这期间我们把音频 SETUP 塞进同一条控制通道，车机会先花 1.2 秒处理音频，
+     *  把 SYN 的应答拖到 RECORD+1.5 秒（20157 87f1668d 就在 36.002 被关）。 */
+    @Volatile private var iapReadyForMedia=false
     private val runtime:RuntimeIap=RuntimeIap({emitRuntime(it)},log,{state->
         log("Runtime iAP state="+state)
+        iapReadyForMedia=state==RuntimeIapState.LINK_READY||state==RuntimeIapState.AUTHENTICATING||
+            state==RuntimeIapState.CONTROL_READY
         if(state in setOf(RuntimeIapState.SYNCHRONIZING,RuntimeIapState.DEGRADED,RuntimeIapState.CLOSED))runtimeCapabilities=CapabilityRegistry()
         nowPlayingPublisher.linkReady(state==RuntimeIapState.CONTROL_READY)
         runtimeChanged(state)
@@ -1800,6 +1806,18 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
                 " offeredRED="+offeredRed)
             log("${"CarPlay audio SETUP category="}${category}${" type="}${route.type}${"/"}${route.purpose}${" codec="}${candidate.codec}${" "}${format.rate}${"/"}${format.channels}${"; receiver raw-AU profile"}")
             // 音频流与屏幕流同一条连接 URL（固件：'stup' 不设自己的 URL，回落到连接 URL）。
+            // v133(20158)：iAP 重同步优先。20157 现场 87f1668d：
+            // 34.391 RECORD → 34.531 音频 SETUP 抢在 SYN 前面入队 → 车机 34.568 发的 SYN
+            // 一直没人读，我们的 SYNACK 只能等定时器（35.570 才重传），
+            // 车机 35.784 处理完音频才回 SYN ACK，35.841 才落表，36.002 直接把控制通道关掉。
+            // 这里在发音频 SETUP 之前等 iAP 落表（上限 800ms），让 SYN 的应答排在音频前面。
+            // setprop carvex.audio.setupGate=0 关闭。
+            if(!iapReadyForMedia&&System.getProperty("carvex.audio.setupGate")?.trim()!="0"){
+                val began=System.nanoTime()
+                while(!iapReadyForMedia&&System.nanoTime()-began<800_000_000L) Thread.sleep(5)
+                log("[carvex.audio] audio SETUP gated on iAP resync waitedMs="+
+                    (System.nanoTime()-began)/1_000_000+" ready="+iapReadyForMedia)
+            }
             setupAttempted=true
             val response=control.plist("SETUP",connectionPath?:"/",mapOf("streams" to listOf(description)))
             check(!stopping){"Audio session stopping"}
