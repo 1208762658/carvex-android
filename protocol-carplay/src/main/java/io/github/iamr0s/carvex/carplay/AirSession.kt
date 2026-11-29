@@ -1008,16 +1008,31 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
             // dispatch 闸门不放行 5000），等于订阅从未发出、车机自然不给号。v134 改成
             // 后台重试到 CONTROL_READY 之后真正发出为止（最多 30 次 × 150ms），
             // 成功一次即退出；失败只记日志，不触碰任何既有发送路径。
-            val g0=byteArrayOf(0,4,0,0x1a.toByte())
+            // v135：还原 iPhone 首订阅形态。iAP2 参数长度含自身 4 字节头（Wire.fields: len=data+4），
+            // 所以 v132 的 group0=0004001a 是合法空值属性、不是编码错误——真正与 iPhone 的差异是
+            // 内容：iPhone 首订阅发整套 Now Playing 属性位图（组0 17 项 + 组1 16 项），从不只列 0x1a。
+            // 这里默认照 iPhone 发全套，窄订阅留 carvex.np.ownArtworkSub.narrow=1 回退。
+            val narrow=System.getProperty("carvex.np.ownArtworkSub.narrow")?.trim()=="1"
+            val attrs=if(narrow)listOf(NowPlayingUpdate.Attribute(0,0x1a))
+                else NowPlayingUpdate.implemented.orderedAttributes
+            val subs=linkedMapOf<Int,ByteArray>()
+            for(g in listOf(0,1)){
+                val items=attrs.filter{it.group==g}.map{it.id to ByteArray(0)}
+                if(items.isNotEmpty())subs[g]=IapWire.fields(items)
+            }
+            val subFields=subs.map{(g,b)->g to b}
             runCatching{
                 val worker=Thread{
                     var tries=0
                     while(tries<30){
                         tries++
-                        val ok=runCatching{runtime.send(NowPlayingUpdate.START,listOf(0 to g0))}.getOrDefault(false)
+                        val ok=runCatching{runtime.send(NowPlayingUpdate.START,subFields)}.getOrDefault(false)
                         if(ok){
-                            log("[carvex.art] own artwork-only 0x5000 subscribe sent ok=true tries="+tries+
-                                " attr=0x1a group0=0004001a");return@Thread
+                            val tx=subFields.joinToString(""){
+                                String.format("g%d=",it.first)+it.second.joinToString(""){b->String.format("%02x",b)}
+                            }
+                            log("[carvex.art] own 0x5000 subscribe sent ok=true tries="+tries+
+                                " narrow="+narrow+" attrs="+attrs.size+" tx="+tx);return@Thread
                         }
                         Thread.sleep(150)
                     }
