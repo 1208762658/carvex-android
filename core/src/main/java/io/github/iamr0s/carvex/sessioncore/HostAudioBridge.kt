@@ -30,13 +30,17 @@ internal fun pcmCallbackHasGap(previousNanos:Long?,currentNanos:Long,format:PcmF
 }
 
 class HostAudioBridge(private val log:(String)->Unit,private val configureRoute:(suspend ()->Unit)?=null):AutoCloseable {
-    data class Snapshot(val received:Long,val dropped:Long,val forwardedBytes:Long,val microphoneBytes:Long)
+    /** v124：末端观测字段。队列深度、重采样器重建次数与最大入队延迟是区分"丢块"与"源节奏抖动"
+     *  的唯一依据；它们只被读取，不参与任何决策。 */
+    data class Snapshot(val received:Long,val dropped:Long,val forwardedBytes:Long,val microphoneBytes:Long,
+        val inflight:Long=0,val rebuilds:Long=0,val maxLagMs:Long=0)
     private data class Binding(val transport:NegotiatedAudioTransport,val formats:Map<Int,PcmFormat>,val mic:PcmFormat?)
     private data class Block(val pcm:ByteArray,val format:PcmFormat,val binding:Binding,val queuedAt:Long)
     private val active=AtomicReference<Map<Int,Binding>>(emptyMap())
     private val micReceiver=AtomicReference<Pair<MicrophoneInput,PcmFormat>?>(null)
     private val closed=AtomicBoolean(false)
     private val received=AtomicLong();private val dropped=AtomicLong();private val forwarded=AtomicLong();private val microphoneBytes=AtomicLong()
+    private val inflight=AtomicLong();private val rebuilds=AtomicLong();private val maxLagMs=AtomicLong()
     /** 抓包诊断：每类 host PCM 的块数/字节与 5 秒节流摘要，用来判断“同一声音到底走了哪一类”。 */
     private val rxBlocks=IntArray(4);private val rxBytes=LongArray(4);private val rxLastLogNs=LongArray(4)
     private val lastPcmNanos=AtomicLongArray(4)
@@ -59,6 +63,10 @@ class HostAudioBridge(private val log:(String)->Unit,private val configureRoute:
         var lastArrival:Long?=null
         for(block in queue){
             val now=System.nanoTime()
+            // v124 观测：入队到真正被处理的延迟上限，是"发送被阻塞"的直接证据。
+            val lagMs=(now-block.queuedAt)/1_000_000L
+            maxLagMs.accumulateAndGet(lagMs){a,b->if(b>a)b else a}
+            inflight.updateAndGet{v->if(v>0)v-1 else 0}
             if(closed.get()||active.get()[category]!==block.binding||!block.binding.transport.ready||now-block.queuedAt>300_000_000L){
                 dropped.incrementAndGet();converter=null;continue
             }
@@ -67,6 +75,7 @@ class HostAudioBridge(private val log:(String)->Unit,private val configureRoute:
                 if(previous!==block.binding||converter?.source!=block.format||
                     pcmCallbackHasGap(lastArrival,block.queuedAt,block.format,block.pcm.size)){
                     converter=Pcm16Converter(block.format,target);previous=block.binding
+                    rebuilds.incrementAndGet()
                     log("${"Audio category="}${category}${" PCM source="}${block.format.rate}${"/"}${block.format.channels}${" target="}${target.rate}${"/"}${target.channels}${"; independent lane"}")
                 }
                 lastArrival=block.queuedAt
@@ -173,11 +182,11 @@ class HostAudioBridge(private val log:(String)->Unit,private val configureRoute:
                 " source="+format.rate+"/"+format.channels+" target="+target.rate+"/"+target.channels+
                 "; this is the host lane that decides speech vs media")
         }
-        if(queue.trySend(block).isFailure){
+        if(!queue.trySend(block).isSuccess){
             // Keep newest source audio when overloaded; never build an unbounded latency backlog.
-            if(queue.tryReceive().isSuccess)dropped.incrementAndGet()
-            if(queue.trySend(block).isFailure)dropped.incrementAndGet()
-        }
+            if(queue.tryReceive().isSuccess){dropped.incrementAndGet();inflight.updateAndGet{v->if(v>0)v-1 else 0}}
+            if(queue.trySend(block).isSuccess)inflight.incrementAndGet() else dropped.incrementAndGet()
+        }else inflight.incrementAndGet()
     }
     /** Host state never invents silence and never discards a live source; it only drops blocks the source already stopped producing. */
     fun state(category:Int,state:Int){
@@ -193,7 +202,7 @@ class HostAudioBridge(private val log:(String)->Unit,private val configureRoute:
         }
         if(flag.getAndSet(active)==active)return
         log("${"CarWith audio category="}${category}${" host state="}${state}${" -> "}"+(if(active)"resume" else "pause")+"; source stops during 0, no local silence inserted")
-        if(!active)while(queues.getValue(category).tryReceive().isSuccess)dropped.incrementAndGet()
+        if(!active)while(queues.getValue(category).tryReceive().isSuccess){dropped.incrementAndGet();inflight.updateAndGet{v->if(v>0)v-1 else 0}}
         val now=System.nanoTime()
         val lastPcm=lastPcmNanos.get(category)
         val transport=this.active.get()[category]?.transport
@@ -220,7 +229,10 @@ class HostAudioBridge(private val log:(String)->Unit,private val configureRoute:
             return accepted
         }finally{routeLock.unlock()}
     }
-    fun snapshot()=Snapshot(received.get(),dropped.get(),forwarded.get(),microphoneBytes.get())
+    fun snapshot()=Snapshot(received.get(),dropped.get(),forwarded.get(),microphoneBytes.get(),
+        inflight.get(),rebuilds.get(),maxLagMs.get())
+    /** 由调用方在其日志窗口结束时调用：延迟峰值按窗口统计，读一次不等于清一次。 */
+    fun resetLagWindow(){maxLagMs.set(0)}
     override fun close(){
         if(!closed.compareAndSet(false,true))return
         active.getAndSet(emptyMap()).values.distinct().forEach{runCatching{it.transport.close()}}

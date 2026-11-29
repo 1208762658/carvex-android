@@ -10,6 +10,9 @@ class VideoRatePolicy(initial:Int,private val minimum:Int=1_000_000,private val 
     private var windowAt:Long?=null
     private var windowAge=0L
     private var windowWrite=0L
+    /** v124：只读暴露当前档位。日志要能回答"预算多少、策略把它压到了多少"。 */
+    @get:Synchronized val currentRate:Int get()=current
+
     @Synchronized fun configure(value:Int):Int {
         require(value>0)
         val accepted=value.coerceIn(minimum,maximum)

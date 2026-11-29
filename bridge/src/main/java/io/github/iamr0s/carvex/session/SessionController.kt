@@ -41,12 +41,13 @@ private const val FAIL_STREAK_LIMIT=5
 /** RECORD 刚过就被切断（对端崩溃重启）时，至少等这么久再碰它。 */
 private const val PEER_CRASH_COOLDOWN_SEC=20
 
-/** 按像素率估算码率：v90(20104) 乘数 13/100 → 186/1000，把 866F 实测几何 1354x666@60 的默认值
- *  从 7.03 Mbps 提到 ≈10.0 Mbps（画质上限实验，用户无法跑 adb，故直接改默认）。
- *  最低 1 Mbps。例：1080p30≈11.6 Mbps、720p30≈5.1 Mbps、1080p60≈23.2 Mbps。 */
+/** 按像素率估算码率。v124：乘数 186/1000 → 370/1000，把 866F 实测几何 1354x666@60 的默认
+ *  从 10.06 Mbps 抬到 ≈20.0 Mbps（0.203 bit/像素 → 0.370，桌面与文字类内容的经验清晰线）。
+ *  车机下发的 hint（本机为 11 Mbps）低于该值时以本值为准，高于时仍取车机值 —— 候选取最高。
+ *  最低 1 Mbps。例：1080p30≈23.0 Mbps、720p30≈10.2 Mbps、1080p60≈46.0 Mbps。 */
 private fun nominalBitrate(width:Int,height:Int,fps:Int):Int {
     val pixelFramesPerSecond=width.toLong()*height*fps
-    return (pixelFramesPerSecond*186/1000).toInt().coerceAtLeast(MIN_BITRATE)
+    return (pixelFramesPerSecond*370/1000).toInt().coerceAtLeast(MIN_BITRATE)
 }
 
 class SessionController(
@@ -219,11 +220,14 @@ class SessionController(
         val encoded=AtomicLong();val dropped=AtomicLong()
         val queueMs=AtomicLong();val writeMs=AtomicLong();val idr=AtomicLong()
         val idleRepeats=AtomicLong();val idleRepeatFailures=AtomicLong()
+        // v124：编码器引用上移到 metrics 之前：5 秒日志要读策略当前档位，Kotlin 局部变量不能前向引用。
+        var video:VideoEncoder?=null
         var measuredAt=System.nanoTime();var measuredFrames=0L;var measuredBytes=0L;var measuredEncoded=0L
         // v122：实时帧率也要落盘。20145 那次"唯一次无感成功"的现场里，frames/encoded 每秒只进了
         // UI state，disk 上一行都没有，于是"感觉只有 30 帧"没法证实也没法证伪。
         var metricsTick=0
         var logAtNanos=System.nanoTime();var logFramesBase=0L;var logBytesBase=0L;var logEncodedBase=0L
+        var logAudioReceivedBase=0L;var logAudioDroppedBase=0L;var logAudioRebuildBase=0L;var logAudioForwardedBase=0L
         val metrics=timer.scheduleAtFixedRate({
             val now=System.nanoTime();val f=frames.get();val b=bytes.get()
             val seconds=(now-measuredAt)/1_000_000_000.0
@@ -238,8 +242,20 @@ class SessionController(
                     BridgeStore.log(id,"[carvex.video] fps="+((f-logFramesBase)/logSecs).toInt()+
                         " encFps="+((encoded.get()-logEncodedBase)/logSecs).toInt()+
                         " mbps="+((b-logBytesBase)*8/logSecs/1_000_000).toInt()+
-                        " frames="+f+" dropped="+dropped.get()+" idleRepeat="+idleRepeats.get())
+                        " policy="+(video?.policyBitrate?.toString()?:"-")+" frames="+f+" dropped="+dropped.get()+
+                        " idleRepeat="+idleRepeats.get())
+                // v124：音频落盘。"偶尔卡一下"只有这里能判死：丢块（发送被阻塞）还是
+                // 重采样器重建（源节奏抖）还是都不是（网络重传）。received 不动时不出行，
+                // 保证没有音频的会话不刷屏。
+                if(!ended.get()&&logSecs>0&&sound.received>logAudioReceivedBase)
+                    BridgeStore.log(id,"[carvex.audio] recv="+((sound.received-logAudioReceivedBase)/logSecs).toInt()+
+                        " drop="+(sound.dropped-logAudioDroppedBase)+" rebuild="+(sound.rebuilds-logAudioRebuildBase)+
+                        " queued="+sound.inflight+" maxLagMs="+sound.maxLagMs+
+                        " kbps="+((sound.forwardedBytes-logAudioForwardedBase)*8/logSecs/1000).toInt())
+                audio.resetLagWindow()
                 logAtNanos=now;logFramesBase=f;logBytesBase=b;logEncodedBase=encoded.get()
+                logAudioReceivedBase=sound.received;logAudioDroppedBase=sound.dropped;logAudioRebuildBase=sound.rebuilds
+                logAudioForwardedBase=sound.forwardedBytes
             }
             measuredAt=now;measuredFrames=f;measuredBytes=b;measuredEncoded=encoded.get()
         },1000,1000,TimeUnit.MILLISECONDS)
@@ -343,7 +359,6 @@ class SessionController(
         val heldKeys=mutableMapOf<Int,Long>()
         var keysClosed=false
         val pendingHostFps=AtomicInteger(0)
-        var video:VideoEncoder?=null
         // v123: 让位机制(g113 的 suspendVideo/resumeVideo、v116 的 hold 窗口、v120 的 0x4300
         // availability 声明)整体回退。按钮回到 v113 之前的语义: 只记日志, 不改会话状态.
         val h=r.own(hostFactory(context,object:HostCallbacks {
@@ -1038,6 +1053,13 @@ class SessionController(
                 BridgeStore.log(id,"Video bitrate="+bitrate+" candidates="+candidates+
                     " (hostHint="+hostHint+" normalized="+normalizedHint+" nominal="+nominal+
                     " hintPixels="+hintPixels+" actualPixels="+actualPixels+" codecCeiling="+videoCeiling+")")
+                // v124：IDR 间隔默认改 2s，但 hostFormat 里若有 "i-frame-interval" 会覆盖它。
+                // 这一行是"最终到底几个 IDR/秒"的唯一证据，避免又出现改完看不见的局面。
+                val iFrameHint=format?.getInt("i-frame-interval")?.takeIf{it>0}
+                BridgeStore.log(id,"Video encoder I-frame interval="+(iFrameHint?.toString()?:"2")+
+                    "s source="+(if(iFrameHint!=null)"host hint" else "v124 default")+
+                    " profileHint="+(format?.getInt("profile")?:"none")+
+                    " bpp="+String.format(java.util.Locale.US,"%.3f",bitrate.toDouble()/(hostWidth.toDouble()*hostHeight*fps)))
                 val videoStartedAt=android.os.SystemClock.elapsedRealtime()
                 fun makeEncoder(rate:Int)=VideoEncoder(hostWidth,hostHeight,rate,bitrate,format,r,{b,config,pts->air.send(b,config,pts)},{n->
                     val count=frames.incrementAndGet();bytes.addAndGet(n.toLong())

@@ -45,7 +45,7 @@ class VideoEncoder(val width:Int,val height:Int,fps:Int,bitrate:Int,hostFormat:B
                 format.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 format.setInteger(MediaFormat.KEY_BIT_RATE,bitrate)
                 format.setInteger(MediaFormat.KEY_FRAME_RATE,fps)
-                format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1)
+                format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,2)
                 val codec=MediaCodec.createByCodecName(candidate.info.name)
                 codec.configure(format,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE)
                 codec.release()
@@ -114,6 +114,8 @@ class VideoEncoder(val width:Int,val height:Int,fps:Int,bitrate:Int,hostFormat:B
     private val pendingBitrate=AtomicInteger(0)
     private val ratePolicy:VideoRatePolicy
     val initialBitrate:Int
+    /** v124：策略当前档位（只读）。用于把"预算"和"实际被压到的码率"分开看。 */
+    val policyBitrate:Int get()=ratePolicy.currentRate
     val encoderName:String get()=codec.name
     val hardwareAccelerated:Boolean get()=codec.codecInfo.isHardwareAccelerated
     @Volatile private var bitrateSupported=true
@@ -151,7 +153,9 @@ class VideoEncoder(val width:Int,val height:Int,fps:Int,bitrate:Int,hostFormat:B
                 setInteger(MediaFormat.KEY_BIT_RATE,initialBitrate);setInteger(MediaFormat.KEY_FRAME_RATE,fps)
                 // Real-time projection: avoid reference reordering and B-frame latency.
                 setInteger(MediaFormat.KEY_MAX_B_FRAMES,0)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1)
+                // v124：IDR 间隔 1s→2s。1354x666 的一次 IDR 约 300–500 KB，每秒一个就是
+                // 2.4–4 Mbps 从 P 帧的预算里被拿走；投屏内容对秒级随机接入没有需求，2 秒足够。
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,2)
                 setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER,fps.toFloat())
                 // Repeat the previous frame after one frame interval, not after the heartbeat
                 // interval: this is what holds the output cadence at the configured frame rate when
