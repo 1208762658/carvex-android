@@ -1517,14 +1517,20 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
     private class ArtworkAck(val id:Byte){
         val start=java.util.concurrent.CountDownLatch(1)
         val complete=java.util.concurrent.CountDownLatch(1)
+        /** v143：0x05=SUCCESS（车机已入库），0x02=CANCEL（它放弃了这次传输）。 */
+        @Volatile var success=false
+        @Volatile var cancelled=false
     }
     @Volatile private var pendingArtworkAck:ArtworkAck?=null
     private fun onArtworkInbound(sessionId:Int,bytes:ByteArray){
         val ack=pendingArtworkAck?:return
         if(bytes.size<2||bytes[0]!=ack.id)return
+        // v143：v142 现场四条传输全是 [id]01 → [id]05 → [id]02。0x05 是 SUCCESS（文件已入库），
+        // 0x02 是 CANCEL。此前只认 1/2，于是把 CANCEL 当成完成确认，SUCCESS 反而从未被识别。
         when(bytes[1].toInt() and 0x0f){
             1->if(ack.start.count>0)ack.start.countDown()
-            2->if(ack.complete.count>0)ack.complete.countDown()
+            5->{ack.success=true;if(ack.complete.count>0)ack.complete.countDown()}
+            2->{ack.cancelled=true;if(ack.complete.count>0)ack.complete.countDown()}
         }
     }
     private fun sendArtworkPacket(sessionId:Int,packet:ByteArray,timeoutMs:Long=8000):Throwable? {
@@ -1717,21 +1723,26 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
                 if(sent==1||sent==chunkCount||sent%8==0)
                     log("artwork chunk progress "+sent+"/"+chunkCount+" bytes="+offset)
             }
-            // v94：complete 一律 inline；不再按奇偶挂"待补发"（那是 60/59 交替 ACK 的根源）。
+            // v143：v142 现场每条 SUCCESS 之后紧跟一条 CANCEL，怀疑是我们末块之后多发的
+            // 独立 COMPLETE(0x05) 被车机当成异常操作后清槽。真机链路只用末块 0x40 表示完成，
+            // 没有独立成功包，故默认不发；carvex.art.completePacket=1 可回退。
+            if(System.getProperty("carvex.art.completePacket")?.trim()=="1"){
             failure=sendArtworkPacket(sessionId,ArtworkFileTransfer.complete(transferId))
             if(failure!=null){
                 log("artwork transfer abandoned at complete: "+failure.javaClass.simpleName+" "+(failure.message?:""))
                 lastArtworkFingerprint.set(null)
                 return@execute
             }
+            }else log("[carvex.art] standalone complete skipped")
             val endAt=System.nanoTime()
             val gotComplete=try{ack.complete.await(1200,java.util.concurrent.TimeUnit.MILLISECONDS)}
                 catch(e:InterruptedException){Thread.currentThread().interrupt();false}
-            log("artwork complete ack got=$gotComplete ms="+((System.nanoTime()-endAt)/1_000_000))
+            log("artwork complete ack got=$gotComplete kind="+(if(ack.success)"success" else if(ack.cancelled)"cancel" else "none")+
+                " ms="+((System.nanoTime()-endAt)/1_000_000))
             pendingArtworkAck=null
-            lastArtworkCompleted=gotComplete
+            lastArtworkCompleted=ack.success
             log("artwork transfer complete session=$sessionId transferId=$transferId chunks=$sent"+
-                " bytes="+jpeg.size+" ack=$gotComplete")
+                " bytes="+jpeg.size+" ack=$gotComplete success="+ack.success+" cancel="+ack.cancelled)
             // iOS 的完成回调叫 _artworkFileTransferIDSent：ID 可能是在传送真正结束之后才作数，
             // 所以完成后再各发一遍同样两种层级。
             announceArtwork(transferId,"post-complete")
