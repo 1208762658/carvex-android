@@ -260,6 +260,7 @@ class SessionController(
                     BridgeStore.log(id,"[carvex.audio] recv="+((sound.received-logAudioReceivedBase)/logSecs).toInt()+
                         " drop="+(sound.dropped-logAudioDroppedBase)+" rebuild="+(sound.rebuilds-logAudioRebuildBase)+
                         " queued="+sound.inflight+" maxLagMs="+sound.maxLagMs+
+                        " srcGap="+sound.srcGaps+" srcGapMax="+sound.srcGapMaxMs+
                         " kbps="+((sound.forwardedBytes-logAudioForwardedBase)*8/logSecs/1000).toInt())
                 audio.resetLagWindow()
                 logAtNanos=now;logFramesBase=f;logBytesBase=b;logEncodedBase=encoded.get()

@@ -33,7 +33,7 @@ class HostAudioBridge(private val log:(String)->Unit,private val configureRoute:
     /** v124：末端观测字段。队列深度、重采样器重建次数与最大入队延迟是区分"丢块"与"源节奏抖动"
      *  的唯一依据；它们只被读取，不参与任何决策。 */
     data class Snapshot(val received:Long,val dropped:Long,val forwardedBytes:Long,val microphoneBytes:Long,
-        val inflight:Long=0,val rebuilds:Long=0,val maxLagMs:Long=0)
+        val inflight:Long=0,val rebuilds:Long=0,val maxLagMs:Long=0,val srcGaps:Long=0,val srcGapMaxMs:Long=0)
     private data class Binding(val transport:NegotiatedAudioTransport,val formats:Map<Int,PcmFormat>,val mic:PcmFormat?)
     private data class Block(val pcm:ByteArray,val format:PcmFormat,val binding:Binding,val queuedAt:Long)
     private val active=AtomicReference<Map<Int,Binding>>(emptyMap())
@@ -41,6 +41,9 @@ class HostAudioBridge(private val log:(String)->Unit,private val configureRoute:
     private val closed=AtomicBoolean(false)
     private val received=AtomicLong();private val dropped=AtomicLong();private val forwarded=AtomicLong();private val microphoneBytes=AtomicLong()
     private val inflight=AtomicLong();private val rebuilds=AtomicLong();private val maxLagMs=AtomicLong()
+    // v151：源端"掉一拍"观测。原有 200ms 门槛只看长 gap，单块丢（80ms 左右）完全隐身。
+    // 这里只计数与打点，不参与任何音频决策。
+    private val srcGaps=AtomicLong();private val srcGapMaxMs=AtomicLong();private val srcGapLogNs=LongArray(4)
     /** 抓包诊断：每类 host PCM 的块数/字节与 5 秒节流摘要，用来判断“同一声音到底走了哪一类”。 */
     private val rxBlocks=IntArray(4);private val rxBytes=LongArray(4);private val rxLastLogNs=LongArray(4)
     private val lastPcmNanos=AtomicLongArray(4)
@@ -168,6 +171,19 @@ class HostAudioBridge(private val log:(String)->Unit,private val configureRoute:
         val block=Block(pcm.copyOf(),format,binding,System.nanoTime())
         val now=System.nanoTime()
         val previousPcm=lastPcmNanos.getAndSet(category,now)
+        // v151：单块级掉拍窗口。80ms 上下（一个 40ms 块）现在可见，仍按 2 秒节流避免刷屏。
+        if(previousPcm!=0L){
+            val gapMs=(now-previousPcm)/1_000_000L
+            val blockMs=block.pcm.size.toLong()*1000/(format.rate*format.channels*2)
+            if(gapMs>=maxOf(60L,blockMs*2)){
+                srcGaps.incrementAndGet()
+                srcGapMaxMs.updateAndGet{m->if(m>=gapMs)m else gapMs}
+                if(now-srcGapLogNs[category]>2_000_000_000L){srcGapLogNs[category]=now
+                    log("[carvex.audio] stanza missing category="+category+" gapMs="+gapMs+
+                        " blockMs="+blockMs+" blocks="+(block.pcm.size/2/(format.channels)))
+                }
+            }
+        }
         if(previousPcm==0L||now-previousPcm>200_000_000L){
             log("Audio source category=$category monoNs=$now blockMs="+
                 (block.pcm.size.toLong()*1000/(format.rate*format.channels*2))+" sourceGapMs="+
@@ -230,9 +246,9 @@ class HostAudioBridge(private val log:(String)->Unit,private val configureRoute:
         }finally{routeLock.unlock()}
     }
     fun snapshot()=Snapshot(received.get(),dropped.get(),forwarded.get(),microphoneBytes.get(),
-        inflight.get(),rebuilds.get(),maxLagMs.get())
+        inflight.get(),rebuilds.get(),maxLagMs.get(),srcGaps.get(),srcGapMaxMs.get())
     /** 由调用方在其日志窗口结束时调用：延迟峰值按窗口统计，读一次不等于清一次。 */
-    fun resetLagWindow(){maxLagMs.set(0)}
+    fun resetLagWindow(){maxLagMs.set(0);srcGapMaxMs.set(0)}
     override fun close(){
         if(!closed.compareAndSet(false,true))return
         active.getAndSet(emptyMap()).values.distinct().forEach{runCatching{it.transport.close()}}
