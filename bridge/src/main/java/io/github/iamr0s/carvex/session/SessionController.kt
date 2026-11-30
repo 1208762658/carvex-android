@@ -327,6 +327,11 @@ class SessionController(
         val progAtMs=java.util.concurrent.atomic.AtomicLong(0)
         val hostProgAtMs=java.util.concurrent.atomic.AtomicLong(0)
         val progLogAtMs=java.util.concurrent.atomic.AtomicLong(0)
+        fun currentElapsedMs():Long{
+            val at=progAtMs.get()
+            if(at==0L)return 0L
+            return (progBaseMs.get()+(android.os.SystemClock.elapsedRealtime()-at)).coerceAtLeast(0L)
+        }
         // v152：进度以"已转发音频字节"为时钟。宿主 intent 的 elapsed 恒 false、AIDL 偶发给 0、
         // duration 抖动都会让锚点归零；字节量单调，且与真正送进车机的声音同源。
         val byteClockBase=java.util.concurrent.atomic.AtomicLong(-1)
@@ -340,16 +345,27 @@ class SessionController(
             if(f<=base)return 0L
             return ((f-base)*1000L/audioBytesPerSec()).coerceAtLeast(0L)
         }
+        // v154：进度只走一个出口。宿主 intent 与 ticker 交替取值，之前两路各自算 elapsed
+        // （intent 用插值 base、ticker 用字节时钟），同一首歌被两套时钟来回拽，就是"跳舞"。
+        // 现在所有 5001 的 elapsed 都从这里出，并加单调锁：没有换曲不允许后退超过 1 秒。
+        val lastSentElapsed=java.util.concurrent.atomic.AtomicLong(0)
+        val monotonicOn=System.getProperty("carvex.np.monotonic")?.trim()!="0"
+        fun progressNow(dur:Long):Long{
+            val clocked=if(byteClockOn)audioClockElapsed() else null
+            var v=(clocked?:currentElapsedMs()).coerceAtLeast(0L)
+            if(monotonicOn&&dur>1L){
+                val last=lastSentElapsed.get()
+                if(last>0L&&v<last-1_000L)v=last
+                v=v.coerceAtMost(dur)
+            }
+            lastSentElapsed.set(v)
+            return v
+        }
         val progressTickerStarted=java.util.concurrent.atomic.AtomicBoolean(false)
         // v149：车机媒体卡按钮能控住 CarWith，但我们上报的状态永远停在"播放中"，
         // 于是车机图标不跟着变。以车机自己的 0xcd 按键为权威翻转本地状态。
         val localPlaying=java.util.concurrent.atomic.AtomicBoolean(true)
         var progFailLogged=false
-        fun currentElapsedMs():Long{
-            val at=progAtMs.get()
-            if(at==0L)return 0L
-            return (progBaseMs.get()+(android.os.SystemClock.elapsedRealtime()-at)).coerceAtLeast(0L)
-        }
         fun startProgressTicker(){
             if(!progressTickerStarted.compareAndSet(false,true))return
             val interp=System.getProperty("carvex.np.progressInterp")?.trim()!="0"
@@ -374,8 +390,8 @@ class SessionController(
                         if(track!=null&&dur>1L&&localPlaying.get()&&
                             (clockOk||(now-progAtMs.get()<8_000L&&now-hostProgAtMs.get()>10_000L))){
                             // 必须先把当前插值写回快照再发，deliverMusic 发的是 latestMusic 的对象本身。
+                            val ticked=progressNow(dur)
                             val clocked=if(byteClockOn)audioClockElapsed() else null
-                            val ticked=(clocked?:currentElapsedMs()).coerceAtMost(dur)
                             if(ticked!=track.elapsedMs)latestMusic.set(track.copy(elapsedMs=ticked))
                             // v147：默认走组1 增量，避免每拍重绘整卡（"进度条一卡一卡"的直接原因）。
                             // carvex.np.progressDelta=0 回退成完整快照投递。
@@ -539,7 +555,10 @@ class SessionController(
                     if(!sameTrack&&!firstAnchor&&byteClockOn)byteClockBase.set(audioBridge?.snapshot()?.forwardedBytes?:-1L)
                     progDurHint.set(durMs);progArtistHint.set(artistText)
                     progPid.set(derivedId);progBaseMs.set(base);progAtMs.set(nowMs)
-                    trackOut=track.copy(elapsedMs=base)
+                    if(!sameTrack&&!firstAnchor)lastSentElapsed.set(0L)
+                    // v154：intent 只负责提供时长/曲目，elapsed 一律走统一出口，避免两套时钟打架。
+                    val unified=progressNow(durMs)
+                    trackOut=track.copy(elapsedMs=unified)
                     if(!sameTrack)BridgeStore.log(id,"[carvex.np] progress anchor reset pid="+derivedId+" duration="+durMs)
                     startProgressTicker()
                 }
