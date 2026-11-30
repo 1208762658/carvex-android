@@ -572,13 +572,19 @@ class SessionController(
                             // a) 与上次提交字节相同 → 跳过（不取消不重传）；
                             // b) 字节不同但距上次提交 <15s → 跳过（15s 远大于 321KB≈6s 的
                             //    传输时长，保证在途传输总能走完；真换歌封面最多延迟 15s）。
+                            // v146：15 秒固定窗口是 321KB/6s 传输时代的产物。现在封面 250×250
+                            // 只有 3~24KB，整条传输 <150ms，这条窗口只会把"新歌的新封面"一路拦到
+                            // 15 秒边界——现场表现就是"有时切歌立刻更（距上次已超 15s），有时要等
+                            // 好一会（刚发过一张，被窗口按住）"。内容相同时仍由 identical 拦掉
+                            // CarWith 每 2~3 秒的重投，不需要再靠时间兜底。
+                            val gateWindowMs=(System.getProperty("carvex.art.gateMs")?.trim()?.toLongOrNull()?:1_200L)
                             val gateNow=SystemClock.elapsedRealtime()
                             val gateOld=artworkGate.get()
                             if(gateOld!=null){
                                 val identical=gateOld.second.contentEquals(jpeg)
-                                if(identical||gateNow-gateOld.first<15_000){
+                                if(identical||gateNow-gateOld.first<gateWindowMs){
                                     BridgeStore.log(id,"[carvex.art] gate skip: "+
-                                        (if(identical)"identical-bytes" else "throttle "+(gateNow-gateOld.first)+"ms")+
+                                        (if(identical)"identical-bytes" else "throttle "+(gateNow-gateOld.first)+"ms/"+gateWindowMs) +
                                         " bytes="+jpeg.size)
                                     return@launch
                                 }
