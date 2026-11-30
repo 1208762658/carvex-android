@@ -1767,6 +1767,14 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
         }
         return true
     }
+    /** v147：进度增量。只带组1 的 0（播放状态）与 1（elapsed），不动媒体项属性。
+     *  整卡完整快照每秒一推会让 866F 重绘整张卡片，观感就是"进度条一卡一卡"；
+     *  真机在稳态下只推变化项。 */
+    fun nowPlayingProgress(elapsedMs:Long,status:Int=1):Boolean =
+        runCatching{
+            val body=IapWire.fields(listOf(0 to byteArrayOf(status.toByte()),1 to IapWire.be32(elapsedMs)))
+            runtime.send(NowPlayingUpdate.ID,listOf(1 to body))
+        }.getOrElse{false}
     /** Firmware message 5201. The caller must have an active 5200 subscription. */
     fun navigationRouteUpdate(values:List<Pair<Int,ByteArray>>):Boolean =
         if(!NavigationGuidance.active) false

@@ -337,7 +337,7 @@ class SessionController(
             val interp=System.getProperty("carvex.np.progressInterp")?.trim()!="0"
             if(!interp){BridgeStore.log(id,"[carvex.np] progress interpolation disabled");return}
             scope.launch(Dispatchers.IO){
-                while(!ended.get()){
+                ticker@ while(!ended.get()){
                     runCatching{
                         val now=android.os.SystemClock.elapsedRealtime()
                         val track=latestMusic.get()
@@ -348,6 +348,19 @@ class SessionController(
                             // 必须先把当前插值写回快照再发，deliverMusic 发的是 latestMusic 的对象本身。
                             val ticked=currentElapsedMs().coerceAtMost(dur)
                             if(ticked!=track.elapsedMs)latestMusic.set(track.copy(elapsedMs=ticked))
+                            // v147：默认走组1 增量，避免每拍重绘整卡（"进度条一卡一卡"的直接原因）。
+                            // carvex.np.progressDelta=0 回退成完整快照投递。
+                            val air=musicAir.get()?:activeAir
+                            val delta=System.getProperty("carvex.np.progressDelta")?.trim()!="0"
+                            if(delta&&air!=null){
+                                val ok=runCatching{air.nowPlayingProgress(ticked)}.getOrElse{false}
+                                if(!ok)deliverMusic(replaceMedia=false)
+                                if(now-progLogAtMs.get()>10_000L){
+                                    progLogAtMs.set(now)
+                                    BridgeStore.log(id,"[carvex.np] progress ticked delta="+ok+" elapsed="+ticked+"ms of "+dur)
+                                }
+                                continue@ticker
+                            }
                             deliverMusic(replaceMedia=false)
                             if(now-progLogAtMs.get()>10_000L){
                                 progLogAtMs.set(now)
@@ -355,7 +368,8 @@ class SessionController(
                             }
                         }
                     }
-                    Thread.sleep(1000)
+                    // v147：500ms 一拍，进度条不再整秒跳格；carvex.np.progressTickMs 可调（300~2000）。
+                    Thread.sleep(System.getProperty("carvex.np.progressTickMs")?.trim()?.toLongOrNull()?.coerceIn(300L,2_000L)?:500L)
                 }
             }
         }
