@@ -327,6 +327,19 @@ class SessionController(
         val progAtMs=java.util.concurrent.atomic.AtomicLong(0)
         val hostProgAtMs=java.util.concurrent.atomic.AtomicLong(0)
         val progLogAtMs=java.util.concurrent.atomic.AtomicLong(0)
+        // v152：进度以"已转发音频字节"为时钟。宿主 intent 的 elapsed 恒 false、AIDL 偶发给 0、
+        // duration 抖动都会让锚点归零；字节量单调，且与真正送进车机的声音同源。
+        val byteClockBase=java.util.concurrent.atomic.AtomicLong(-1)
+        val progDurHint=java.util.concurrent.atomic.AtomicLong(0)
+        val progArtistHint=java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val byteClockOn=System.getProperty("carvex.np.byteClock")?.trim()!="0"
+        fun audioBytesPerSec():Long=(audioBridge?.musicSampleRate()?:48_000).toLong()*4L
+        fun audioClockElapsed():Long?{
+            val base=byteClockBase.get();if(base<0L)return null
+            val f=audioBridge?.snapshot()?.forwardedBytes?:return null
+            if(f<=base)return 0L
+            return ((f-base)*1000L/audioBytesPerSec()).coerceAtLeast(0L)
+        }
         val progressTickerStarted=java.util.concurrent.atomic.AtomicBoolean(false)
         // v149：车机媒体卡按钮能控住 CarWith，但我们上报的状态永远停在"播放中"，
         // 于是车机图标不跟着变。以车机自己的 0xcd 按键为权威翻转本地状态。
@@ -351,7 +364,8 @@ class SessionController(
                         // 停播后进度自然停住，不会一路跑到终点骗人。
                         if(track!=null&&dur>1L&&localPlaying.get()&&now-progAtMs.get()<8_000L&&now-hostProgAtMs.get()>10_000L){
                             // 必须先把当前插值写回快照再发，deliverMusic 发的是 latestMusic 的对象本身。
-                            val ticked=currentElapsedMs().coerceAtMost(dur)
+                            val clocked=if(byteClockOn)audioClockElapsed() else null
+                            val ticked=(clocked?:currentElapsedMs()).coerceAtMost(dur)
                             if(ticked!=track.elapsedMs)latestMusic.set(track.copy(elapsedMs=ticked))
                             // v147：默认走组1 增量，避免每拍重绘整卡（"进度条一卡一卡"的直接原因）。
                             // carvex.np.progressDelta=0 回退成完整快照投递。
@@ -372,7 +386,8 @@ class SessionController(
                             deliverMusic(replaceMedia=false)
                             if(now-progLogAtMs.get()>10_000L){
                                 progLogAtMs.set(now)
-                                BridgeStore.log(id,"[carvex.np] progress ticked elapsed="+currentElapsedMs()+"ms of "+dur)
+                                BridgeStore.log(id,"[carvex.np] progress ticked elapsed="+ticked+"ms src="+
+                                    (if(clocked!=null)"audio-clock" else "interp")+" of "+dur)
                             }
                         }
                     }
@@ -498,8 +513,14 @@ class SessionController(
                 if(durMs!=null){
                     val nowMs=android.os.SystemClock.elapsedRealtime()
                     // 换曲（派生 id 变）从 0 重新计时；同曲沿用锚点，避免 CarWith 3 秒一次广播把进度来回拽。
-                    val sameTrack=progPid.get()==derivedId
+                    // v152：宿主 duration 会抖（同曲不同毫秒），artist+duration 哈希一变就被判成新曲而归零。
+                    // 3 秒内视为同曲；只有 artist 真变或时长大幅跳才重置。
+                    val sameTrack=progPid.get()==derivedId||
+                        (artistText==progArtistHint.get()&&progDurHint.get()>0L&&
+                         kotlin.math.abs(durMs-progDurHint.get())<=3_000L)
                     val base=if(sameTrack)currentElapsedMs().coerceAtMost(durMs) else 0L
+                    if(!sameTrack&&byteClockOn)byteClockBase.set(audioBridge?.snapshot()?.forwardedBytes?:-1L)
+                    progDurHint.set(durMs);progArtistHint.set(artistText)
                     progPid.set(derivedId);progBaseMs.set(base);progAtMs.set(nowMs)
                     trackOut=track.copy(elapsedMs=base)
                     if(!sameTrack)BridgeStore.log(id,"[carvex.np] progress anchor reset pid="+derivedId+" duration="+durMs)
@@ -516,7 +537,12 @@ class SessionController(
                 // v139：CarWith 的 AIDL 进度回调如果真被调用，就以它为准（10 秒内不再插值）。
                 val nowMs=android.os.SystemClock.elapsedRealtime()
                 hostProgAtMs.set(nowMs)
-                if(progress in 0..0xffffffffL){progBaseMs.set(progress);progAtMs.set(nowMs)}
+                if(progress in 0..0xffffffffL){
+                    if(byteClockOn){
+                        if(nowMs-progLogAtMs.get()>10_000L){progLogAtMs.set(nowMs)
+                            BridgeStore.log(id,"[carvex.np] aidl progress ignored value="+progress+" (byte clock)")}
+                    }else{progBaseMs.set(progress);progAtMs.set(nowMs)}
+                }
                 if(nowMs-progLogAtMs.get()>10_000L){
                     progLogAtMs.set(nowMs)
                     BridgeStore.log(id,"[carvex.np] host music progress="+progress+" (CarWith AIDL)")
