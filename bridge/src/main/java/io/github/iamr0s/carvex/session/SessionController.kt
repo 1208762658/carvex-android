@@ -522,6 +522,12 @@ class SessionController(
                         // 所以 v139 的 ticker 一次都没启动、5001 里 elapsed 永远是空。
                         // 这里在 Intent 路径补同一套锚点：同曲沿用插值锚点，换曲从 0（或宿主给的
                         // elapsed）重新起算，然后拉起 ticker 每秒推一次 5001。
+                        // v145：CarWith 的 music_info 不带任何播放状态（CarLifeMusicIntent 里没有
+                        // status 字段），5001 组1/0x00 因此一直缺省，866F 把卡片停在"暂停"态
+                        // ——22:15 现场录屏里音乐明明在播、进度条也在走，中间按钮却还是播放三角。
+                        // 这里给正在广播媒体信息的曲目补 Playing；carvex.np.status=none 回退不发。
+                        val forcedStatus=if(System.getProperty("carvex.np.status")?.trim()?.lowercase()=="none")null
+                            else NowPlayingUpdate.PlaybackStatus.PLAYING
                         val durMs=parsed.durationMs
                         if(durMs!=null&&durMs>1L){
                             val nowMs=android.os.SystemClock.elapsedRealtime()
@@ -531,12 +537,12 @@ class SessionController(
                                 else (parsed.elapsedMs?.coerceIn(0L,durMs)?:0L)
                             if(pid!=null)progPid.set(pid)
                             progBaseMs.set(base);progAtMs.set(nowMs)
-                            latestMusic.set(parsed.copy(elapsedMs=base))
+                            latestMusic.set(parsed.copy(elapsedMs=base,status=forcedStatus?:parsed.status))
                             BridgeStore.log(id,"[carvex.np] intent progress anchor pid="+pid+" base="+base+
                                 "ms dur="+durMs+" same="+same+
                                 " interp="+(System.getProperty("carvex.np.progressInterp")?.trim()!="0"))
                             startProgressTicker()
-                        }else latestMusic.set(parsed)
+                        }else latestMusic.set(parsed.copy(status=forcedStatus?:parsed.status))
                         BridgeStore.log(id,"CarLife music Intent normalized for 5001: title="+
                             (parsed.title!=null)+" artist="+(parsed.artist!=null)+" album="+
                             (parsed.album!=null)+" duration="+(parsed.durationMs!=null)+
