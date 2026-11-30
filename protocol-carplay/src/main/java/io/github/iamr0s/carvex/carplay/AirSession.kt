@@ -1750,12 +1750,18 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
             // 否则刚挂上的封面会被下一条更新清掉。
             val stateful=runCatching{nowPlayingPublisher.artwork(transferId)}.getOrElse{false}
             log("artwork state set id=$transferId sent=$stateful")
-            // 真 iPhone 在 866F 上出图也是"延迟显示"，说明车机是过一会儿才去读/渲染的。
-            // 因此在 0.4s / 2.5s / 6s 各补报一次 ID，覆盖晚渲染窗口。
-            for((n,delay) in listOf(400L,2500L,6000L).withIndex()){
+            // v144：补报改成"完整媒体项快照"而不是只带 0x1a 的单字段增量。
+            // 只带 0x1a 的 5001 在车机看来是一次"没有变化的属性更新"，往往被直接忽略，
+            // 于是封面要等下一次真正重绘（下一条进度/下一首）才出现——这就是切歌后延迟的来源。
+            // 发完整快照会强制它重建媒体项并重新取图；节奏也提前到 0.15s / 0.6s / 2s。
+            // carvex.art.reannounceFull=0 回退旧形态。
+            val fullReannounce=System.getProperty("carvex.art.reannounceFull")?.trim()!="0"
+            for((n,delay) in listOf(150L,600L,2000L).withIndex()){
                 val id=transferId
                 artworkReannouncer.schedule({
-                    runCatching{announceArtwork(id,"reannounce"+(n+1))}
+                    val full=if(fullReannounce)runCatching{nowPlayingPublisher.artwork(id)}.getOrElse{false} else false
+                    if(!full)runCatching{announceArtwork(id,"reannounce"+(n+1))}
+                    else log("[carvex.art] reannounce"+(n+1)+" full snapshot sent id="+(id.toInt() and 0xff))
                 },delay,java.util.concurrent.TimeUnit.MILLISECONDS)
             }
         }

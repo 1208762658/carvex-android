@@ -516,7 +516,27 @@ class SessionController(
                 if(action=="carlife_vehicle_music_info"){
                     val parsed=CarLifeMusicIntent.parse(intent)
                     if(parsed!=null){
-                        latestMusic.set(parsed)
+                        // v144：进度插值此前只挂在 musicInfo（AIDL）回调上，而 866F 现场 CarWith
+                        // 走的是 carlife_vehicle_music_info 这条 Intent 路径（日志里从没有
+                        // "[carvex.artwork] nowplaying persistentId" 那一行，AIDL 从未被调用），
+                        // 所以 v139 的 ticker 一次都没启动、5001 里 elapsed 永远是空。
+                        // 这里在 Intent 路径补同一套锚点：同曲沿用插值锚点，换曲从 0（或宿主给的
+                        // elapsed）重新起算，然后拉起 ticker 每秒推一次 5001。
+                        val durMs=parsed.durationMs
+                        if(durMs!=null&&durMs>1L){
+                            val nowMs=android.os.SystemClock.elapsedRealtime()
+                            val pid=parsed.persistentId
+                            val same=pid!=null&&pid!=0L&&progPid.get()==pid
+                            val base=if(same)currentElapsedMs().coerceAtMost(durMs)
+                                else (parsed.elapsedMs?.coerceIn(0L,durMs)?:0L)
+                            if(pid!=null)progPid.set(pid)
+                            progBaseMs.set(base);progAtMs.set(nowMs)
+                            latestMusic.set(parsed.copy(elapsedMs=base))
+                            BridgeStore.log(id,"[carvex.np] intent progress anchor pid="+pid+" base="+base+
+                                "ms dur="+durMs+" same="+same+
+                                " interp="+(System.getProperty("carvex.np.progressInterp")?.trim()!="0"))
+                            startProgressTicker()
+                        }else latestMusic.set(parsed)
                         BridgeStore.log(id,"CarLife music Intent normalized for 5001: title="+
                             (parsed.title!=null)+" artist="+(parsed.artist!=null)+" album="+
                             (parsed.album!=null)+" duration="+(parsed.durationMs!=null)+
