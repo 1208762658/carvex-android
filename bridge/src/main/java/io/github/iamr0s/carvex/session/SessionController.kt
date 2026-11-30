@@ -327,6 +327,9 @@ class SessionController(
         val hostProgAtMs=java.util.concurrent.atomic.AtomicLong(0)
         val progLogAtMs=java.util.concurrent.atomic.AtomicLong(0)
         val progressTickerStarted=java.util.concurrent.atomic.AtomicBoolean(false)
+        // v149：车机媒体卡按钮能控住 CarWith，但我们上报的状态永远停在"播放中"，
+        // 于是车机图标不跟着变。以车机自己的 0xcd 按键为权威翻转本地状态。
+        val localPlaying=java.util.concurrent.atomic.AtomicBoolean(true)
         fun currentElapsedMs():Long{
             val at=progAtMs.get()
             if(at==0L)return 0L
@@ -344,7 +347,7 @@ class SessionController(
                         val dur=track?.durationMs?:0L
                         // 只在"还在被 CarWith 刷新"（8 秒内有过广播）且没有 host 回调接管时推进，
                         // 停播后进度自然停住，不会一路跑到终点骗人。
-                        if(track!=null&&dur>1L&&now-progAtMs.get()<8_000L&&now-hostProgAtMs.get()>10_000L){
+                        if(track!=null&&dur>1L&&localPlaying.get()&&now-progAtMs.get()<8_000L&&now-hostProgAtMs.get()>10_000L){
                             // 必须先把当前插值写回快照再发，deliverMusic 发的是 latestMusic 的对象本身。
                             val ticked=currentElapsedMs().coerceAtMost(dur)
                             if(ticked!=track.elapsedMs)latestMusic.set(track.copy(elapsedMs=ticked))
@@ -541,7 +544,8 @@ class SessionController(
                         // ——22:15 现场录屏里音乐明明在播、进度条也在走，中间按钮却还是播放三角。
                         // 这里给正在广播媒体信息的曲目补 Playing；carvex.np.status=none 回退不发。
                         val forcedStatus=if(System.getProperty("carvex.np.status")?.trim()?.lowercase()=="none")null
-                            else NowPlayingUpdate.PlaybackStatus.PLAYING
+                            else if(localPlaying.get())NowPlayingUpdate.PlaybackStatus.PLAYING
+                            else NowPlayingUpdate.PlaybackStatus.PAUSED
                         val durMs=parsed.durationMs
                         if(durMs!=null&&durMs>1L){
                             val nowMs=android.os.SystemClock.elapsedRealtime()
@@ -752,6 +756,16 @@ class SessionController(
             val down=eventId.endsWith(":down")
             // U2IW consumes Consumer/Telephony presses once; releases only update decoder state.
             if(!down)return true
+            if(prefix=="media"&&usage==0xcd&&System.getProperty("carvex.np.status")?.trim()?.lowercase()!="none"){
+                val playing=!localPlaying.get()
+                localPlaying.set(playing)
+                val st=if(playing)NowPlayingUpdate.PlaybackStatus.PLAYING else NowPlayingUpdate.PlaybackStatus.PAUSED
+                latestMusic.get()?.let{latestMusic.set(it.copy(status=st))}
+                val at=android.os.SystemClock.elapsedRealtime()
+                if(playing){progBaseMs.set(currentElapsedMs());progAtMs.set(at)}
+                scope.launch(Dispatchers.IO){runCatching{deliverMusic(replaceMedia=false)}}
+                BridgeStore.log(id,"[carvex.np] hid toggle playing="+playing+" elapsed="+currentElapsedMs())
+            }
             val systemCode=if(prefix=="media")keyAdapter.systemMediaUsage(usage)else null
             var useSystem=systemCode!=null
             // v148：866F 车机卡片的播放/暂停键一直无效——现场（22:33 录屏）点按后图标与进度都不动，
@@ -759,7 +773,9 @@ class SessionController(
             // CarWith 不认。改成默认走系统媒体键（dispatchMediaKeyEvent → KEYCODE_MEDIA_PLAY_PAUSE），
             // CarWith 的音乐播放器是当前活跃 MediaSession，系统键能直接命中。
             // carvex.hid.mediaRoute=host 回退旧路由。
-            val mediaRouteSystem=System.getProperty("carvex.hid.mediaRoute")?.trim()?.lowercase()!="host"
+            // v149：现场确认 host 路由本来就能控住 CarWith（"键是管用的"），v148 改系统键属于
+            // 误判方向，默认回退 host；carvex.hid.mediaRoute=system 才走系统媒体键。
+            val mediaRouteSystem=System.getProperty("carvex.hid.mediaRoute")?.trim()?.lowercase()=="system"
             val code=when{
                 !mediaRouteSystem&&prefix=="media"&&usage==0xcd&&keyAdapter.mediaUsage(0xb0)!=null&&keyAdapter.mediaUsage(0xb1)!=null->
                     mediaPlayback.choose(requireNotNull(keyAdapter.mediaUsage(0xb0)),requireNotNull(keyAdapter.mediaUsage(0xb1))).also{
