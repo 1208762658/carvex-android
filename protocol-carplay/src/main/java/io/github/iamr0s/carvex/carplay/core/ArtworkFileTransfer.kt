@@ -106,6 +106,11 @@ object ArtworkFileTransfer {
      *  在 0x10006e158 处静默退出（它是车机→手机方向的握手）。首块 bit7(0x80) 是车机
      *  自家发送路径的"首块"约定（SendBufferPacket 0x10006c1c4: orr w8, w22, #0x80），
      *  接收侧不校验，按协议对齐补上。 */
+    /** v142：数据块的基本类型字节。iAP2 传输类型表里 0x02 是 CANCEL（xcertplay 实测样本
+     *  与 20166 现场都证实），数据必须是 0x00，首块 0x80、末块 0x40。此前 TYPE_CHUNK=2
+     *  等于每推一块都在通知车机"取消"，20166 现场三条传输全部以 0x01→0x02 收场。
+     *  carvex.art.chunkBase=2 可回退旧行为。 */
+    val CHUNK_BASE=(System.getProperty("carvex.art.chunkBase")?.trim()?.toIntOrNull(16) ?: 0)
     const val CHUNK_FLAG_FIRST=0x80
     const val CHUNK_FLAG_LAST=0x40
     fun chunk(transferId:Byte,body:ByteArray,first:Boolean=false,last:Boolean=false):ByteArray {
@@ -115,7 +120,7 @@ object ArtworkFileTransfer {
             // Success 不触发，文件不入库。START/COMPLETE 照发，链路语义与 v98 全等。
             return byteArrayOf(transferId,TYPE_CHUNK_V98.toByte())+body
         }
-        var type=TYPE_CHUNK
+        var type=CHUNK_BASE
         if(first)type=type or CHUNK_FLAG_FIRST
         if(last)type=type or CHUNK_FLAG_LAST
         return byteArrayOf(transferId,type.toByte())+body

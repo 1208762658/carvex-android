@@ -1,7 +1,4 @@
 package io.github.iamr0s.carvex.carplay
-
-/** v141：镜像回发对端 0x5000 的计数上限（防环回）。 */
-private val npMirrorSent=java.util.concurrent.atomic.AtomicInteger()
 import io.github.iamr0s.carvex.sessioncore.*
 
 import android.annotation.SuppressLint
@@ -19,6 +16,9 @@ import java.net.*
 import java.nio.ByteBuffer
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+/** v141：镜像回发对端 0x5000 的计数上限（防环回）。 */
+private val npMirrorSent=java.util.concurrent.atomic.AtomicInteger()
 
 data class BootstrapAuthentication(val generation:Int,val epoch:Long,val controlVersion:Int,val aaTrusted:Boolean,
     val challengeSignatureVerified:Boolean=false) {
@@ -1219,7 +1219,7 @@ object Bootstrap {
                         // link.send 通道，不经 RuntimeIap 闸门，也不等 AirSession。最多 3 条。
                         if(command.id==0x5000&&System.getProperty("carvex.np.subMirror")?.trim()!="0"&&npMirrorSent.get()<3){
                             val n=npMirrorSent.incrementAndGet()
-                            val groups=fields.take(3)
+                            val groups=fields.ordered.take(3)
                             try{
                                 send(0x5000,groups)
                                 log("[carvex.art] mirrored peer 0x5000 n="+n+" groups="+groups.joinToString("|"){String.format("%02x:%d",it.first,it.second.size)})
