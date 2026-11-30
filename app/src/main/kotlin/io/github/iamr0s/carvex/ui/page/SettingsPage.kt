@@ -135,6 +135,17 @@ fun SettingsPage(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
             Text(stringResource(R.string.airplay_security_automatic), modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall)
+            var syncHost by remember { mutableStateOf(BridgeStore.options.value.syncHostResolution) }
+            SwitchRow(stringResource(R.string.settings_sync_host_resolution), syncHost) { v ->
+                syncHost = v
+                vm.updateSyncHostResolution(v)
+            }
+            Text(
+                stringResource(R.string.settings_sync_host_resolution_supporting),
+                style = MaterialTheme.typography.bodySmall,
+                color = cs.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
             var logCapture by remember { mutableStateOf(BridgeStore.options.value.logCapture) }
             SwitchRow(stringResource(R.string.settings_log_capture), logCapture) { v ->
                 logCapture = v

@@ -172,4 +172,6 @@
     <string name="airplay_security_automatic">安全流程由程序按内部支持配置自动选择；缺少适用配置或认证材料时会说明原因。</string>
     <string name="settings_log_capture">Capture runtime logs</string>
     <string name="settings_log_capture_supporting">When off, nothing is collected or written to disk. Connection and casting keep working, and logs stay silent until you turn it back on.</string>
+    <string name="settings_sync_host_resolution">Match host resolution</string>
+    <string name="settings_sync_host_resolution_supporting">Encode at the canvas size CarWith suggests (1720x860 in our field log) instead of the receiver 1354x666, and let the head unit scale it. Takes effect on the next connection.</string>
 </resources>

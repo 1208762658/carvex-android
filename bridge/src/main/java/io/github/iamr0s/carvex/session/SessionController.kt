@@ -1026,11 +1026,23 @@ class SessionController(
                 val queriedWidth=if(format?.containsKey("width")==true)format.getInt("width") else activeScreen.width
                 val queriedHeight=if(format?.containsKey("height")==true)format.getInt("height") else activeScreen.height
                 val proportional=queriedWidth>0&&queriedHeight>0&&activeScreen.width.toLong()*queriedHeight==activeScreen.height.toLong()*queriedWidth
-                val hostWidth=if(proportional)queriedWidth else activeScreen.width
-                val hostHeight=if(proportional)queriedHeight else activeScreen.height
-                if(!proportional&&format?.containsKey("width")==true&&format.containsKey("height"))BridgeStore.log(id,"${"CarWith encode suggestion "}${queriedWidth}${"x"}${queriedHeight}${" has different aspect ratio from receiver "}${activeScreen.width}${"x"}${activeScreen.height}${"; using receiver dimensions"}")
+                // 「同步宿主分辨率」：宿主（CarWith）给的建议尺寸比车机 display 大（实测 1720x860 对
+                // 1354x666，像素多 64%），严格等比判据会把它当"异比例"丢掉，于是 CarWith 只能按车机
+                // 尺寸二次排版。开关打开时接受 ≤2% 的比例偏差，直接按宿主的尺寸开画布与编码器。
+                val hostRatioPct=if(queriedWidth>0&&queriedHeight>0)
+                    kotlin.math.abs(activeScreen.width.toLong()*queriedHeight-activeScreen.height.toLong()*queriedWidth)
+                        .toDouble()*100.0/(activeScreen.height.toLong()*queriedWidth).toDouble() else 100.0
+                val hostTolerance=if(o.syncHostResolution)2.0 else 0.0
+                val followHost=proportional||(o.syncHostResolution&&queriedWidth>0&&queriedHeight>0&&hostRatioPct<=hostTolerance)
+                val hostWidth=if(followHost)queriedWidth else activeScreen.width
+                val hostHeight=if(followHost)queriedHeight else activeScreen.height
+                if(!followHost&&format?.containsKey("width")==true&&format.containsKey("height"))BridgeStore.log(id,"${"CarWith encode suggestion "}${queriedWidth}${"x"}${queriedHeight}${" has different aspect ratio from receiver "}${activeScreen.width}${"x"}${activeScreen.height}${"; using receiver dimensions"}")
+                BridgeStore.log(id,"[carvex.video] followHostSize="+followHost+" enabled="+o.syncHostResolution+" suggestion="+queriedWidth+"x"+queriedHeight+
+                    " receiver="+activeScreen.width+"x"+activeScreen.height+" deltaPct="+String.format(java.util.Locale.US,"%.2f",hostRatioPct)+
+                    " host="+hostWidth+"x"+hostHeight)
                 BridgeStore.log(id,"${"Video geometry: receiver="}${activeScreen.width}${"x"}${activeScreen.height}${" host="}${hostWidth}${"x"}${hostHeight}${" proportional="}${proportional}")
-                val geometry=ProjectionGeometry(activeScreen.width,activeScreen.height,hostWidth,hostHeight)
+                val geometry=ProjectionGeometry(activeScreen.width,activeScreen.height,hostWidth,hostHeight,
+                    if(followHost&&!proportional)hostTolerance else 0.0)
                 projectionGeometry.set(geometry)
                 // 帧率：接收端 maxFPS 与车机建议都只是上限，取较小者；编码器再夹一次。
                 val receiverFps=activeScreen.fps

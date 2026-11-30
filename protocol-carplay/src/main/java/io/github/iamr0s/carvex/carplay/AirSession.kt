@@ -1015,12 +1015,22 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
             val narrow=System.getProperty("carvex.np.ownArtworkSub.narrow")?.trim()=="1"
             val attrs=if(narrow)listOf(NowPlayingUpdate.Attribute(0,0x1a))
                 else NowPlayingUpdate.implemented.orderedAttributes
-            val subs=linkedMapOf<Int,ByteArray>()
-            for(g in listOf(0,1)){
-                val items=attrs.filter{it.group==g}.map{it.id to ByteArray(0)}
-                if(items.isNotEmpty())subs[g]=IapWire.fields(items)
+            // v137：车机 5000 handler（0x100149fd4 起的"订阅集合落表"）读的是**顶层参数
+            // 0x1c（媒体项属性）与 0x12（播放属性）**，不是 group0/group1；集合A 为空时
+            // 0x10014a1c8 的 count<1 直接跳过发号主路径（0x10014a53c）→ 永不分配传输号。
+            // 20161 实测：订阅 ok=true 但 0 条带值 0x1a，正对这条分支。
+            // 现在同一份属性列表同时以 0x1c/0x12 发出，旧组 0/1 默认保留（carvex.np.subLegacyGroups=0 关）。
+            val subs0=IapWire.fields(attrs.filter{it.group==0}.map{it.id to ByteArray(0)})
+            val subs1=IapWire.fields(attrs.filter{it.group==1}.map{it.id to ByteArray(0)})
+            val legacy=System.getProperty("carvex.np.subLegacyGroups")?.trim()!="0"
+            val subFields=buildList{
+                if(legacy){
+                    if(subs0.isNotEmpty())add(0 to subs0)
+                    if(subs1.isNotEmpty())add(1 to subs1)
+                }
+                if(subs0.isNotEmpty())add(0x1c to subs0)
+                if(subs1.isNotEmpty())add(0x12 to subs1)
             }
-            val subFields=subs.map{(g,b)->g to b}
             runCatching{
                 val worker=Thread{
                     var tries=0

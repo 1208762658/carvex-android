@@ -55,7 +55,11 @@ data class Options(val appearance:Appearance=Appearance.SYSTEM,val color:Int=DEF
                    val autoConnect:Boolean=true,
                    /** 日志监听开关：关掉后 [BridgeStore.log] 立即返回，既不进 UI 流也不写盘，
                     *  用于长期跑车时避免日志刷屏带来的 IO 与 Compose 重组开销。默认开。 */
-                   val logCapture:Boolean=true){
+                   val logCapture:Boolean=true,
+                   /** 「同步宿主分辨率」：宿主（CarWith）通过 format() 建议的编码尺寸与车机 display
+                    *  宽高比不完全相等时（实测建议 1720x860 vs 车机 1354x666，差 1.6%），是否仍采纳。
+                    *  开启时编码尺寸跟随宿主建议，车机端缩放显示；关闭时回到严格等比、只用车机尺寸。 */
+                   val syncHostResolution:Boolean=true){
     /**
      * Name presented to the CarPlay receiver.
      *
@@ -180,7 +184,8 @@ object BridgeStore {
             p.getString("target",default.target)?:"",savedMac,p.getBoolean("listen",default.listen),p.getInt("retryIntervalSeconds",default.retryIntervalSeconds),
             p.getInt("dpi",default.dpi),p.getBoolean("experiment",default.experiment),
             p.getString("deviceName",default.deviceName)?:"",p.getBoolean("bindNetwork",default.bindNetwork),p.getBoolean("frontSurface",default.frontSurface),
-            p.getBoolean("autoConnect",default.autoConnect),p.getBoolean("logCapture",default.logCapture))
+            p.getBoolean("autoConnect",default.autoConnect),p.getBoolean("logCapture",default.logCapture),
+            p.getBoolean("syncHostResolution",default.syncHostResolution))
         captureLogs=optionState.value.logCapture
         scope.launch {
             val f=File(context.filesDir,"diagnostic.log")
@@ -247,6 +252,7 @@ object BridgeStore {
             .putInt("dpi",normalized.dpi).putBoolean("experiment",normalized.experiment)
             .putString("deviceName",name).putBoolean("bindNetwork",normalized.bindNetwork).putBoolean("frontSurface",normalized.frontSurface)
             .putBoolean("autoConnect",normalized.autoConnect).putBoolean("logCapture",normalized.logCapture)
+            .putBoolean("syncHostResolution",normalized.syncHostResolution)
             .remove("pairingPin").remove("airPlaySecurity").apply()
     }
     @Synchronized fun update(id:String,transform:(SessionState)->SessionState){if(mutable.value.id==id)mutable.value=transform(mutable.value)}

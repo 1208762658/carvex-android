@@ -126,4 +126,6 @@
     <string name="airplay_security_automatic">安全流程由程序按内部支持配置自动选择；缺少适用配置或认证材料时会说明原因。</string>
     <string name="settings_log_capture">记录运行日志</string>
     <string name="settings_log_capture_supporting">关掉后不再采集、不再写盘；连接与投屏照常工作，日志页保持沉默，随时可以再打开。</string>
+    <string name="settings_sync_host_resolution">同步宿主分辨率</string>
+    <string name="settings_sync_host_resolution_supporting">按 CarWith 建议的画布尺寸编码（实测 1720×860，比车机 1354×666 更大），由车机缩放显示；关闭则严格按车机分辨率。下次连接生效。</string>
 </resources>

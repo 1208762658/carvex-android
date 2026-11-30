@@ -237,6 +237,13 @@ class DeviceViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 日志监听开关。先落一条标记再关闸，否则关闭后这条自己也被丢弃、无从判断何时恢复过。 */
+    /** 分辨率在视频 SETUP 时一次性决定，这里只落配置，下一次连接才生效。 */
+    fun updateSyncHostResolution(enabled: Boolean) {
+        if (enabled == BridgeStore.options.value.syncHostResolution) return
+        BridgeStore.configure(BridgeStore.options.value.copy(syncHostResolution = enabled))
+        BridgeStore.log("ui", "syncHostResolution=$enabled (applies on next connection)")
+    }
+
     fun updateLogCapture(enabled: Boolean) {
         if (enabled == BridgeStore.options.value.logCapture) return
         BridgeStore.log("ui", "logCapture=$enabled (requested by settings)")
