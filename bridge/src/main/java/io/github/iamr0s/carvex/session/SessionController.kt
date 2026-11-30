@@ -315,6 +315,50 @@ class SessionController(
         fun deliverMusic(replaceMedia:Boolean=true){synchronized(musicLock){
             if(!ended.get())latestMusic.get()?.let{musicAir.get()?.nowPlaying(it,replaceMedia=replaceMedia)}
         }}
+        // v139：「进度条不动」在本会话里是纯数据缺口，不是协议问题——CarWith 的音乐广播实测
+        // 569 条、每次只有 6 个键（album/artist/cover/coverUrl/duration/song），从不带进度；
+        // AIDL notifyMusicProgress 也没被调用过（音乐 intent 归一化一直打印 elapsed=false）。
+        // 车机进度条走 5001 的 group1 参数 1（elapsed），没值就永远停在 0；iPhone 正常是因为
+        // iOS 每次 Now Playing 更新都带 elapsed。这里按墙钟插值：同一曲目（派生 id 不变）
+        // 从上次锚点线性推进，host 回调若出现则以它为准（10 秒内的回调优先，不插值）。
+        val progPid=java.util.concurrent.atomic.AtomicLong(0)
+        val progBaseMs=java.util.concurrent.atomic.AtomicLong(0)
+        val progAtMs=java.util.concurrent.atomic.AtomicLong(0)
+        val hostProgAtMs=java.util.concurrent.atomic.AtomicLong(0)
+        val progLogAtMs=java.util.concurrent.atomic.AtomicLong(0)
+        val progressTickerStarted=java.util.concurrent.atomic.AtomicBoolean(false)
+        fun currentElapsedMs():Long{
+            val at=progAtMs.get()
+            if(at==0L)return 0L
+            return (progBaseMs.get()+(android.os.SystemClock.elapsedRealtime()-at)).coerceAtLeast(0L)
+        }
+        fun startProgressTicker(){
+            if(!progressTickerStarted.compareAndSet(false,true))return
+            val interp=System.getProperty("carvex.np.progressInterp")?.trim()!="0"
+            if(!interp){BridgeStore.log(id,"[carvex.np] progress interpolation disabled");return}
+            scope.launch(Dispatchers.IO){
+                while(!ended.get()){
+                    runCatching{
+                        val now=android.os.SystemClock.elapsedRealtime()
+                        val track=latestMusic.get()
+                        val dur=track?.durationMs?:0L
+                        // 只在"还在被 CarWith 刷新"（8 秒内有过广播）且没有 host 回调接管时推进，
+                        // 停播后进度自然停住，不会一路跑到终点骗人。
+                        if(track!=null&&dur>1L&&now-progAtMs.get()<8_000L&&now-hostProgAtMs.get()>10_000L){
+                            // 必须先把当前插值写回快照再发，deliverMusic 发的是 latestMusic 的对象本身。
+                            val ticked=currentElapsedMs().coerceAtMost(dur)
+                            if(ticked!=track.elapsedMs)latestMusic.set(track.copy(elapsedMs=ticked))
+                            deliverMusic(replaceMedia=false)
+                            if(now-progLogAtMs.get()>10_000L){
+                                progLogAtMs.set(now)
+                                BridgeStore.log(id,"[carvex.np] progress ticked elapsed="+currentElapsedMs()+"ms of "+dur)
+                            }
+                        }
+                    }
+                    Thread.sleep(1000)
+                }
+            }
+        }
         // 导航下行：5201（路线/剩余距离）+ 按需的 5202（机动点）。两者都只在车机订阅过
         // 5200 之后才发；未标定的枚举保持缺席，日志必须能回答"发没发、发了什么"。
         fun pushSnapshot(s:NavigationSnapshot){
@@ -427,7 +471,19 @@ class SessionController(
                     queueIndex=info.index.toLong().takeIf{it>=0},queueCount=info.playlistSize.toLong().takeIf{it>0},
                     persistentId=derivedId)
                 BridgeStore.log(id,"[carvex.artwork] nowplaying persistentId="+derivedId+" basis=artist+duration artist="+(artistText?:"")+" duration="+durationKey+" title="+(titleText?:""))
-                latestMusic.set(track)
+                val durMs=info.duration.takeIf{it in 1..0xffffffffL}
+                var trackOut=track
+                if(durMs!=null){
+                    val nowMs=android.os.SystemClock.elapsedRealtime()
+                    // 换曲（派生 id 变）从 0 重新计时；同曲沿用锚点，避免 CarWith 3 秒一次广播把进度来回拽。
+                    val sameTrack=progPid.get()==derivedId
+                    val base=if(sameTrack)currentElapsedMs().coerceAtMost(durMs) else 0L
+                    progPid.set(derivedId);progBaseMs.set(base);progAtMs.set(nowMs)
+                    trackOut=track.copy(elapsedMs=base)
+                    if(!sameTrack)BridgeStore.log(id,"[carvex.np] progress anchor reset pid="+derivedId+" duration="+durMs)
+                    startProgressTicker()
+                }
+                latestMusic.set(trackOut)
                 scope.launch(Dispatchers.IO){
                     runCatching{deliverMusic()}
                         .onFailure{BridgeStore.log(id,"nowplaying send failed: "+it.javaClass.simpleName)}
@@ -435,6 +491,14 @@ class SessionController(
             }
             override fun musicProgress(progress:Long){
                 if(ended.get())return
+                // v139：CarWith 的 AIDL 进度回调如果真被调用，就以它为准（10 秒内不再插值）。
+                val nowMs=android.os.SystemClock.elapsedRealtime()
+                hostProgAtMs.set(nowMs)
+                if(progress in 0..0xffffffffL){progBaseMs.set(progress);progAtMs.set(nowMs)}
+                if(nowMs-progLogAtMs.get()>10_000L){
+                    progLogAtMs.set(nowMs)
+                    BridgeStore.log(id,"[carvex.np] host music progress="+progress+" (CarWith AIDL)")
+                }
                 BridgeStore.update(id){it.copy(hostMusicProgress=progress)}
                 if(progress in 0..0xffffffffL){
                     val old=latestMusic.get()?:NowPlayingUpdate.Track()
