@@ -372,6 +372,7 @@ class SessionController(
             return v
         }
         val progressTickerStarted=java.util.concurrent.atomic.AtomicBoolean(false)
+        val msLogAt=java.util.concurrent.atomic.AtomicLong(0)
         // v149：车机媒体卡按钮能控住 CarWith，但我们上报的状态永远停在"播放中"，
         // 于是车机图标不跟着变。以车机自己的 0xcd 按键为权威翻转本地状态。
         val localPlaying=java.util.concurrent.atomic.AtomicBoolean(true)
@@ -383,6 +384,10 @@ class SessionController(
             scope.launch(Dispatchers.IO){
                 ticker@ while(!ended.get()){
                     runCatching{
+                        // v156：每 10 秒探一次系统 MediaSession，确认能否从那里读到 CarWith 的真实 position。
+                        val msAt=android.os.SystemClock.elapsedRealtime()
+                        if(msAt-msLogAt.get()>10_000L){msLogAt.set(msAt)
+                            BridgeStore.log(id,"[carvex.np] msession "+MediaSessionProbe.snapshot(context))}
                         val now=android.os.SystemClock.elapsedRealtime()
                         val track=latestMusic.get()
                         val dur=track?.durationMs?:0L
