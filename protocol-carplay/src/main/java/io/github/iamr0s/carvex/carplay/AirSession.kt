@@ -1017,7 +1017,20 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
             // 内容：iPhone 首订阅发整套 Now Playing 属性位图（组0 17 项 + 组1 16 项），从不只列 0x1a。
             // 这里默认照 iPhone 发全套，窄订阅留 carvex.np.ownArtworkSub.narrow=1 回退。
             val narrow=System.getProperty("carvex.np.ownArtworkSub.narrow")?.trim()=="1"
+            // v140(20165)：按 xcertplay（Android 车机端 iAP2 实现，实测能跑通 iPhone 的
+            // NowPlaying/封面）的标准订阅模板收敛参数集：组0 媒体项 [1 标题,4 时长,6 专辑,
+            // 12 艺术家,0x1a 封面文件传输号]、组1 播放态 [0 状态,1 已播,2 队列序号,3 队列总数,
+            // 7 App名]，全部零长度（void，长度字段=4）。
+            // v137 全量 17+15 项、v138 只发 0x1c 全量，车机均零回应；固件解析一旦撞到不认识
+            // 的子参数会中止整条解析，0x1a 就不落表，发号闸门 __isSubscribingForMediaItemAttribute
+            // 必然 false。carvex.np.subTpl=0 回退 v138 全量形态。
+            val tpl=System.getProperty("carvex.np.subTpl")?.trim()!="0"
+            val tplAttrs=listOf(
+                0 to 1,0 to 4,0 to 6,0 to 12,0 to 0x1a,
+                1 to 0,1 to 1,1 to 2,1 to 3,1 to 7
+            ).map{NowPlayingUpdate.Attribute(it.first,it.second)}
             val attrs=if(narrow)listOf(NowPlayingUpdate.Attribute(0,0x1a))
+                else if(tpl)tplAttrs
                 else NowPlayingUpdate.implemented.orderedAttributes
             // v137：车机 5000 handler（0x100149fd4 起的"订阅集合落表"）读的是**顶层参数
             // 0x1c（媒体项属性）与 0x12（播放属性）**，不是 group0/group1；集合A 为空时
@@ -1038,7 +1051,7 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
                     if(subs1.isNotEmpty())add(1 to subs1)
                 }
                 if(subs0.isNotEmpty())add(0x1c to subs0)
-                if(playGroup&&subs1.isNotEmpty())add(0x12 to subs1)
+                if((playGroup||tpl)&&subs1.isNotEmpty())add(0x12 to subs1)
             }
             runCatching{
                 val worker=Thread{
@@ -1050,8 +1063,10 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
                             // 组号摘要 + 每组字节数。20162 的 tx 全量十六进制撞上日志单行上限被截断，
                             // 无法确认 0x1c 是否真带出去；这里只留可判读的组号。
                             val tx=subFields.joinToString("|"){String.format("%02x:%d",it.first,it.second.size)}
+                            val pids=attrs.joinToString(","){String.format("%02x/%02x",it.group,it.id)}
                             log("[carvex.art] own 0x5000 subscribe sent ok=true tries="+tries+
-                                " narrow="+narrow+" attrs="+attrs.size+" groups="+tx+
+                                " mode="+(if(narrow)"narrow" else if(tpl)"tpl" else "full")+
+                                " attrs="+attrs.size+" groups="+tx+" pids="+pids+
                                 " legacy="+legacy+" playGroup="+playGroup);return@Thread
                         }
                         Thread.sleep(150)
