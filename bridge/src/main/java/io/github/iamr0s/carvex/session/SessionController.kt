@@ -754,8 +754,14 @@ class SessionController(
             if(!down)return true
             val systemCode=if(prefix=="media")keyAdapter.systemMediaUsage(usage)else null
             var useSystem=systemCode!=null
+            // v148：866F 车机卡片的播放/暂停键一直无效——现场（22:33 录屏）点按后图标与进度都不动，
+            // 而日志是 "code=8102 systemRoute=false delivered=true"：键被送成 host 侧自定义码，
+            // CarWith 不认。改成默认走系统媒体键（dispatchMediaKeyEvent → KEYCODE_MEDIA_PLAY_PAUSE），
+            // CarWith 的音乐播放器是当前活跃 MediaSession，系统键能直接命中。
+            // carvex.hid.mediaRoute=host 回退旧路由。
+            val mediaRouteSystem=System.getProperty("carvex.hid.mediaRoute")?.trim()?.lowercase()!="host"
             val code=when{
-                prefix=="media"&&usage==0xcd&&keyAdapter.mediaUsage(0xb0)!=null&&keyAdapter.mediaUsage(0xb1)!=null->
+                !mediaRouteSystem&&prefix=="media"&&usage==0xcd&&keyAdapter.mediaUsage(0xb0)!=null&&keyAdapter.mediaUsage(0xb1)!=null->
                     mediaPlayback.choose(requireNotNull(keyAdapter.mediaUsage(0xb0)),requireNotNull(keyAdapter.mediaUsage(0xb1))).also{
                         useSystem=false
                     }
