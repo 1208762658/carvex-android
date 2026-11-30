@@ -330,6 +330,7 @@ class SessionController(
         // v149：车机媒体卡按钮能控住 CarWith，但我们上报的状态永远停在"播放中"，
         // 于是车机图标不跟着变。以车机自己的 0xcd 按键为权威翻转本地状态。
         val localPlaying=java.util.concurrent.atomic.AtomicBoolean(true)
+        var progFailLogged=false
         fun currentElapsedMs():Long{
             val at=progAtMs.get()
             if(at==0L)return 0L
@@ -354,10 +355,13 @@ class SessionController(
                             // v147：默认走组1 增量，避免每拍重绘整卡（"进度条一卡一卡"的直接原因）。
                             // carvex.np.progressDelta=0 回退成完整快照投递。
                             val air=musicAir.get()?:activeAir
-                            val delta=System.getProperty("carvex.np.progressDelta")?.trim()!="0"
+                            val delta=System.getProperty("carvex.np.progressDelta")?.trim()=="1"
                             if(delta&&air!=null){
                                 val ok=runCatching{air.nowPlayingProgress(ticked)}.getOrElse{false}
-                                if(!ok)deliverMusic(replaceMedia=false)
+                                if(!ok){progAtMs.set(now)
+                                    if(!progFailLogged){progFailLogged=true
+                                        BridgeStore.log(id,"[carvex.np] progress delta rejected; skip tick")}
+                                }
                                 if(now-progLogAtMs.get()>10_000L){
                                     progLogAtMs.set(now)
                                     BridgeStore.log(id,"[carvex.np] progress ticked delta="+ok+" elapsed="+ticked+"ms of "+dur)
@@ -372,7 +376,7 @@ class SessionController(
                         }
                     }
                     // v147：500ms 一拍，进度条不再整秒跳格；carvex.np.progressTickMs 可调（300~2000）。
-                    Thread.sleep(System.getProperty("carvex.np.progressTickMs")?.trim()?.toLongOrNull()?.coerceIn(300L,2_000L)?:500L)
+                    Thread.sleep(System.getProperty("carvex.np.progressTickMs")?.trim()?.toLongOrNull()?.coerceIn(800L,2_000L)?:1_000L)
                 }
             }
         }

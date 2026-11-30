@@ -1756,7 +1756,7 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
             // 发完整快照会强制它重建媒体项并重新取图；节奏也提前到 0.15s / 0.6s / 2s。
             // carvex.art.reannounceFull=0 回退旧形态。
             val fullReannounce=System.getProperty("carvex.art.reannounceFull")?.trim()!="0"
-            for((n,delay) in listOf(150L,600L,2000L).withIndex()){
+            for((n,delay) in listOf(600L).withIndex()){
                 val id=transferId
                 artworkReannouncer.schedule({
                     val full=if(fullReannounce)runCatching{nowPlayingPublisher.artwork(id)}.getOrElse{false} else false
