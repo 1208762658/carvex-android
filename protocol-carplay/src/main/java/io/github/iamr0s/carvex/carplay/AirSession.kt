@@ -328,7 +328,11 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
                     log("VW-866F new-protocol 0x4300 sent="+ok4+" after old-path signals (CSDN new-protocol CarPlay availability+transport; not advertised by 866F)")
                     // v96(20110)：订阅闸门镜像——所有既有序列（4e0d/4e0e/4e0b/4300）保持
                     // 原顺序不动，最后补发自家 0x5000（镜像车机参数表），让封面闸门放行。
-                    sendOwnNowPlayingSubscribe(subscribeFields)
+                    // v138：镜像默认关。20162 实测同一场里出现两条 5000（本模块 0x1c/0x12 版 +
+                    // 这里的 0/1/2 镜像版），车机对两条都零回应；先把冗余的那条摘掉，
+                    // 恢复留 carvex.np.mirror=1。
+                    if(System.getProperty("carvex.np.mirror")?.trim()=="1")sendOwnNowPlayingSubscribe(subscribeFields)
+                    else log("[carvex.art] legacy 0x5000 mirror skipped (carvex.np.mirror!=1)")
                 }
             }
         }else{
@@ -1022,14 +1026,19 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
             // 现在同一份属性列表同时以 0x1c/0x12 发出，旧组 0/1 默认保留（carvex.np.subLegacyGroups=0 关）。
             val subs0=IapWire.fields(attrs.filter{it.group==0}.map{it.id to ByteArray(0)})
             val subs1=IapWire.fields(attrs.filter{it.group==1}.map{it.id to ByteArray(0)})
-            val legacy=System.getProperty("carvex.np.subLegacyGroups")?.trim()!="0"
+            // v138：20162 实测同时发 0/1 + 0x1c/0x12 四组，车机仍零回应（无 5001/5003 入站）。
+            // 固件发号判据只看顶层 0x1c 集合是否非空（0x10014a1d0 cmp count,#1），0x12 是播放属性、
+            // 与本路径无关。为把报文收到最短可验证形态：默认只发 0x1c 一组；
+            // carvex.np.subPlayGroup=1 追加 0x12，carvex.np.subLegacyGroups=1 追加旧组 0/1。
+            val legacy=System.getProperty("carvex.np.subLegacyGroups")?.trim()=="1"
+            val playGroup=System.getProperty("carvex.np.subPlayGroup")?.trim()=="1"
             val subFields=buildList{
                 if(legacy){
                     if(subs0.isNotEmpty())add(0 to subs0)
                     if(subs1.isNotEmpty())add(1 to subs1)
                 }
                 if(subs0.isNotEmpty())add(0x1c to subs0)
-                if(subs1.isNotEmpty())add(0x12 to subs1)
+                if(playGroup&&subs1.isNotEmpty())add(0x12 to subs1)
             }
             runCatching{
                 val worker=Thread{
@@ -1038,11 +1047,12 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
                         tries++
                         val ok=runCatching{runtime.send(NowPlayingUpdate.START,subFields)}.getOrDefault(false)
                         if(ok){
-                            val tx=subFields.joinToString(""){
-                                String.format("g%d=",it.first)+it.second.joinToString(""){b->String.format("%02x",b)}
-                            }
+                            // 组号摘要 + 每组字节数。20162 的 tx 全量十六进制撞上日志单行上限被截断，
+                            // 无法确认 0x1c 是否真带出去；这里只留可判读的组号。
+                            val tx=subFields.joinToString("|"){String.format("%02x:%d",it.first,it.second.size)}
                             log("[carvex.art] own 0x5000 subscribe sent ok=true tries="+tries+
-                                " narrow="+narrow+" attrs="+attrs.size+" tx="+tx);return@Thread
+                                " narrow="+narrow+" attrs="+attrs.size+" groups="+tx+
+                                " legacy="+legacy+" playGroup="+playGroup);return@Thread
                         }
                         Thread.sleep(150)
                     }
@@ -1053,7 +1063,7 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
         }
         NowPlayingUpdate.pendingSubscription?.let{
             // v96：先补自家 5000 订阅（闸门放行），再回放车机订阅并推默认态/快照。
-            sendOwnNowPlayingSubscribe(it)
+            if(System.getProperty("carvex.np.mirror")?.trim()=="1")sendOwnNowPlayingSubscribe(it)
             nowPlayingPublisher.command(NowPlayingUpdate.START,it)
             NowPlayingUpdate.pendingSubscription=null
             log("Now Playing subscription replayed from bootstrap")
