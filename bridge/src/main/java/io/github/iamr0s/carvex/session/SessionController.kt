@@ -349,11 +349,21 @@ class SessionController(
         // （intent 用插值 base、ticker 用字节时钟），同一首歌被两套时钟来回拽，就是"跳舞"。
         // 现在所有 5001 的 elapsed 都从这里出，并加单调锁：没有换曲不允许后退超过 1 秒。
         val lastSentElapsed=java.util.concurrent.atomic.AtomicLong(0)
+        // v155：AIDL notifyMusicProgress 是唯一权威进度（VendorCastHost:141）。20174 日志里"0 次"
+        // 是日志被 progLogAtMs 与 ticker 共用节流导致的假阴性，不是没回调。
+        val aidlSeen=java.util.concurrent.atomic.AtomicInteger(0)
+        // v156：拖动识别。aidlLast=上一次权威值，lastAnchorMs=上一次换曲清零时刻。
+        val aidlLast=java.util.concurrent.atomic.AtomicLong(-1)
+        val lastAnchorMs=java.util.concurrent.atomic.AtomicLong(0)
+        fun aidlFresh():Boolean{val at=hostProgAtMs.get()
+            return at>0L&&android.os.SystemClock.elapsedRealtime()-at<5_000L}
         val monotonicOn=System.getProperty("carvex.np.monotonic")?.trim()!="0"
         fun progressNow(dur:Long):Long{
             val clocked=if(byteClockOn)audioClockElapsed() else null
-            var v=(clocked?:currentElapsedMs()).coerceAtLeast(0L)
-            if(monotonicOn&&dur>1L){
+            // v155：有 AIDL 权威值就听它（主机毫秒进度），5 秒内新鲜；否则字节时钟兜底，最后才是插值。
+            var v=(if(aidlFresh())currentElapsedMs() else (clocked?:currentElapsedMs())).coerceAtLeast(0L)
+            // v156：AIDL 新鲜时禁止用单调锁——用户往后拖进度是合法"后退"，锁住就等于不响应拖动。
+            if(monotonicOn&&dur>1L&&!aidlFresh()){
                 val last=lastSentElapsed.get()
                 if(last>0L&&v<last-1_000L)v=last
                 v=v.coerceAtMost(dur)
@@ -386,9 +396,9 @@ class SessionController(
                             if(fwd>0L){byteClockBase.set(fwd)
                                 BridgeStore.log(id,"[carvex.np] byte clock armed forwarded="+fwd)}
                         }
-                        val clockOk=byteClockOn&&audioClockElapsed()!=null
+                        val clockOk=aidlFresh()||(byteClockOn&&audioClockElapsed()!=null)
                         if(track!=null&&dur>1L&&localPlaying.get()&&
-                            (clockOk||(now-progAtMs.get()<8_000L&&now-hostProgAtMs.get()>10_000L))){
+                            (clockOk||now-progAtMs.get()<8_000L)){
                             // 必须先把当前插值写回快照再发，deliverMusic 发的是 latestMusic 的对象本身。
                             val ticked=progressNow(dur)
                             val clocked=if(byteClockOn)audioClockElapsed() else null
@@ -555,6 +565,7 @@ class SessionController(
                     if(!sameTrack&&!firstAnchor&&byteClockOn)byteClockBase.set(audioBridge?.snapshot()?.forwardedBytes?:-1L)
                     progDurHint.set(durMs);progArtistHint.set(artistText)
                     progPid.set(derivedId);progBaseMs.set(base);progAtMs.set(nowMs)
+                    if(!sameTrack)lastAnchorMs.set(nowMs)
                     if(!sameTrack&&!firstAnchor)lastSentElapsed.set(0L)
                     // v154：intent 只负责提供时长/曲目，elapsed 一律走统一出口，避免两套时钟打架。
                     val unified=progressNow(durMs)
@@ -570,29 +581,36 @@ class SessionController(
             }
             override fun musicProgress(progress:Long){
                 if(ended.get())return
-                // v139：CarWith 的 AIDL 进度回调如果真被调用，就以它为准（10 秒内不再插值）。
+                if(progress !in 0..0xffffffffL){
+                    BridgeStore.log(id,"Host music progress outside u32 ignored: "+progress);return
+                }
                 val nowMs=android.os.SystemClock.elapsedRealtime()
-                // v153：字节时钟模式下不再用 AIDL 回调去"证活"宿主——它一来就把 ticker 关 10 秒，
-                // 结果进度彻底不动。AIDL 值仍记日志，但不参与锚点也不参与闸门。
-                if(!byteClockOn)hostProgAtMs.set(nowMs)
-                if(progress in 0..0xffffffffL){
-                    if(byteClockOn){
-                        if(nowMs-progLogAtMs.get()>10_000L){progLogAtMs.set(nowMs)
-                            BridgeStore.log(id,"[carvex.np] aidl progress ignored value="+progress+" (byte clock)")}
-                    }else{progBaseMs.set(progress);progAtMs.set(nowMs)}
+                val prev=aidlLast.getAndSet(progress)
+                // v156：同曲偶发 0 是宿主抖动，丢掉；真换曲（刚清过锚点 5 秒内）才允许 0。
+                if(progress==0L&&prev>=1_000L&&nowMs-lastAnchorMs.get()>5_000L){
+                    BridgeStore.log(id,"[carvex.np] aidl zero ignored prev="+prev);return
                 }
-                if(nowMs-progLogAtMs.get()>10_000L){
-                    progLogAtMs.set(nowMs)
-                    BridgeStore.log(id,"[carvex.np] host music progress="+progress+" (CarWith AIDL)")
-                }
+                // 大于 2 秒的跳变就是拖动（正常推进每秒才 1000ms 以内）。
+                val isSeek=prev>=0L&&kotlin.math.abs(progress-prev)>2_000L
+                if(isSeek)lastSentElapsed.set(progress)
+                hostProgAtMs.set(nowMs)
+                progBaseMs.set(progress);progAtMs.set(nowMs)
+                // v155：不再每条回调都重发整卡 0x5001——CarWith 若秒级回传，会和控制链路抢轮次，
+                // 与 20174 的 Broken pipe 属同一类风险。统一由 ticker 每秒发一次。
+                val seen=aidlSeen.incrementAndGet()
+                if(seen<=5||isSeek||nowMs-progLogAtMs.get()>10_000L){
+                    if(seen<=5||isSeek)progLogAtMs.set(nowMs)
+                    BridgeStore.log(id,"[carvex.np] host music progress="+progress+"ms src=aidl n="+seen+
+                        (if(isSeek)" seek from="+prev+" delta="+(progress-prev) else""))}
                 BridgeStore.update(id){it.copy(hostMusicProgress=progress)}
-                if(progress in 0..0xffffffffL){
-                    val old=latestMusic.get()?:NowPlayingUpdate.Track()
-                    latestMusic.set(old.copy(elapsedMs=progress))
+                latestMusic.get()?.let{latestMusic.set(it.copy(elapsedMs=progress))}
+                // v156：拖动必须立刻同步到车机（等 1 秒 ticker 会看着"拖了没反应"）。
+                // 普通推进仍由 ticker 每秒统一发，不回到"每条回调整卡重发"的高压路径。
+                if(isSeek){
                     scope.launch(Dispatchers.IO){runCatching{deliverMusic()}.onFailure{
-                        BridgeStore.log(id,"nowplaying progress send failed: "+it.javaClass.simpleName)
-                    }}
-                }else BridgeStore.log(id,"Host music progress outside u32 ignored: "+progress)
+                        BridgeStore.log(id,"nowplaying seek send failed: "+it.javaClass.simpleName)}}
+                }
+                startProgressTicker()
             }
             override fun optionalAction(intent:android.content.Intent){
                 if(ended.get())return
