@@ -1007,7 +1007,11 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
         // 这里补一条只列 0x1a 的自家 0x5000 订阅（iAP2 里 5000 是双向的，每端各自声明
         // 自己要收的属性），只发一次、失败只记日志，不动任何既有发送路径。
         // setprop carvex.np.ownArtworkSub=0 关闭。
-        if(System.getProperty("carvex.np.ownArtworkSub")?.trim()!="0"){
+        // v141：subMirror 默认开时，订阅形态由 Bootstrap 握手层"原样镜像对端 5000"负责，
+        // 这里不再补发第二种形态，避免同一会话里出现两种 5000 方言。
+        if(System.getProperty("carvex.np.subMirror")?.trim()!="0")
+            log("[carvex.art] own 0x5000 skipped (subMirror on, bootstrap mirror owns subscription)")
+        else if(System.getProperty("carvex.np.ownArtworkSub")?.trim()!="0"){
             // v132 只在 linkReady 处试了一次（20157 现场 ok=false：那一刻链路还在 2048 阶段，
             // dispatch 闸门不放行 5000），等于订阅从未发出、车机自然不给号。v134 改成
             // 后台重试到 CONTROL_READY 之后真正发出为止（最多 30 次 × 150ms），

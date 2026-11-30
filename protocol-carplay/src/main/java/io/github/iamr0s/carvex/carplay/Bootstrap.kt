@@ -1,4 +1,7 @@
 package io.github.iamr0s.carvex.carplay
+
+/** v141：镜像回发对端 0x5000 的计数上限（防环回）。 */
+private val npMirrorSent=java.util.concurrent.atomic.AtomicInteger()
 import io.github.iamr0s.carvex.sessioncore.*
 
 import android.annotation.SuppressLint
@@ -1209,8 +1212,22 @@ object Bootstrap {
                             " keys="+DigitalAudioAndDestination.destinationReasonKeys)
                     // 5000/5002 是"开始/停止 Now Playing 更新"的订阅命令（第 17 章 §2.1/§2.3）。
                     // 它们可能在识别阶段就到达，交给 Now Playing 发布器；没有接收方时仍按未知命令记录。
-                    0x5000,0x5002,0x5003->if(onNowPlayingCommand?.invoke(command.id,fields)!=true)
-                        log("Unsupported handshake command "+command.id.toString(16)+"; ignored")
+                    0x5000,0x5002,0x5003->{
+                        // v141：866F 链路 NORMAL 后 1.4s 就发 5000，我们的 RuntimeIap 上行要等
+                        // CONTROL_READY（实测 8s），对端 5000/5002 抖 4 轮后放弃。这里抢在握手层
+                        // 原样镜像对端这条 5000（组 0/1/2 + 组1 0x11=00000000），用 Bootstrap 的
+                        // link.send 通道，不经 RuntimeIap 闸门，也不等 AirSession。最多 3 条。
+                        if(command.id==0x5000&&System.getProperty("carvex.np.subMirror")?.trim()!="0"&&npMirrorSent.get()<3){
+                            val n=npMirrorSent.incrementAndGet()
+                            val groups=fields.take(3)
+                            try{
+                                send(0x5000,groups)
+                                log("[carvex.art] mirrored peer 0x5000 n="+n+" groups="+groups.joinToString("|"){String.format("%02x:%d",it.first,it.second.size)})
+                            }catch(t:Throwable){log("[carvex.art] mirror 0x5000 failed n="+n+": "+t)}
+                        }
+                        if(onNowPlayingCommand?.invoke(command.id,fields)!=true)
+                            log("Unsupported handshake command "+command.id.toString(16)+"; ignored")
+                    }
                     // VoiceOver 全族（5601–5613）：本实现没有 VoiceOver 后端，明确记录并忽略，
                     // 不伪造应答，也不当作未知命令静默丢弃。
                     in 0x5601..0x5613->log("VoiceOver message 0x"+command.id.toString(16)+" unsupported (no VoiceOver backend)")
