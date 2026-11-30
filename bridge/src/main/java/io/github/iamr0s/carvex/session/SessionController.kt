@@ -362,7 +362,17 @@ class SessionController(
                         val dur=track?.durationMs?:0L
                         // 只在"还在被 CarWith 刷新"（8 秒内有过广播）且没有 host 回调接管时推进，
                         // 停播后进度自然停住，不会一路跑到终点骗人。
-                        if(track!=null&&dur>1L&&localPlaying.get()&&now-progAtMs.get()<8_000L&&now-hostProgAtMs.get()>10_000L){
+                        // v153：ticker 原来被两道"宿主新鲜度"闸门按住（8 秒内必须有 intent、10 秒内不能有 AIDL）。
+                        // 字节时钟不依赖宿主广播，只要有音频在走就必须推；否则会出现"走几秒就冻住"。
+                        // v153：字节时钟不等宿主广播——第一帧音频转发出去就 arm，elapsed 从 0 起算。
+                        if(byteClockOn&&byteClockBase.get()<0L){
+                            val fwd=audioBridge?.snapshot()?.forwardedBytes?:0L
+                            if(fwd>0L){byteClockBase.set(fwd)
+                                BridgeStore.log(id,"[carvex.np] byte clock armed forwarded="+fwd)}
+                        }
+                        val clockOk=byteClockOn&&audioClockElapsed()!=null
+                        if(track!=null&&dur>1L&&localPlaying.get()&&
+                            (clockOk||(now-progAtMs.get()<8_000L&&now-hostProgAtMs.get()>10_000L))){
                             // 必须先把当前插值写回快照再发，deliverMusic 发的是 latestMusic 的对象本身。
                             val clocked=if(byteClockOn)audioClockElapsed() else null
                             val ticked=(clocked?:currentElapsedMs()).coerceAtMost(dur)
@@ -518,8 +528,15 @@ class SessionController(
                     val sameTrack=progPid.get()==derivedId||
                         (artistText==progArtistHint.get()&&progDurHint.get()>0L&&
                          kotlin.math.abs(durMs-progDurHint.get())<=3_000L)
-                    val base=if(sameTrack)currentElapsedMs().coerceAtMost(durMs) else 0L
-                    if(!sameTrack&&byteClockOn)byteClockBase.set(audioBridge?.snapshot()?.forwardedBytes?:-1L)
+                    // v153：首锚点（progPid 还是 0）不能用 0 重置——那会在"歌已经开始走了几秒"后
+                    // 突然把进度打回 0，正是现场看到的"几秒后归零一次"。只有真换曲才归零。
+                    val firstAnchor=progPid.get()==0L
+                    val base=when{
+                        sameTrack->currentElapsedMs().coerceAtMost(durMs)
+                        firstAnchor->(if(byteClockOn)audioClockElapsed()?:0L else currentElapsedMs()).coerceAtMost(durMs)
+                        else->0L
+                    }
+                    if(!sameTrack&&!firstAnchor&&byteClockOn)byteClockBase.set(audioBridge?.snapshot()?.forwardedBytes?:-1L)
                     progDurHint.set(durMs);progArtistHint.set(artistText)
                     progPid.set(derivedId);progBaseMs.set(base);progAtMs.set(nowMs)
                     trackOut=track.copy(elapsedMs=base)
@@ -536,7 +553,9 @@ class SessionController(
                 if(ended.get())return
                 // v139：CarWith 的 AIDL 进度回调如果真被调用，就以它为准（10 秒内不再插值）。
                 val nowMs=android.os.SystemClock.elapsedRealtime()
-                hostProgAtMs.set(nowMs)
+                // v153：字节时钟模式下不再用 AIDL 回调去"证活"宿主——它一来就把 ticker 关 10 秒，
+                // 结果进度彻底不动。AIDL 值仍记日志，但不参与锚点也不参与闸门。
+                if(!byteClockOn)hostProgAtMs.set(nowMs)
                 if(progress in 0..0xffffffffL){
                     if(byteClockOn){
                         if(nowMs-progLogAtMs.get()>10_000L){progLogAtMs.set(nowMs)
