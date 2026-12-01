@@ -390,6 +390,8 @@ class SessionController(
         val lastAirVal=java.util.concurrent.atomic.AtomicLong(-1)
         // v161：纯歌词刷新的日志节流（30 秒一条），避免把"去重生效"变成日志洪水。
         val dedupLogAtMs=java.util.concurrent.atomic.AtomicLong(0)
+        // v162：music-info 的 extras 键集合，变了才 dump 一次完整键值
+        val musicExtraKeys=java.util.concurrent.atomic.AtomicReference<String?>(null)
         val lastAirAt=java.util.concurrent.atomic.AtomicLong(0)
         val msLogAt=java.util.concurrent.atomic.AtomicLong(0)
         // v149：车机媒体卡按钮能控住 CarWith，但我们上报的状态永远停在"播放中"，
@@ -710,6 +712,29 @@ class SessionController(
                 val action=intent.action?:"null"
                 BridgeStore.update(id){it.copy(hostOptionalActions=it.hostOptionalActions+1)}
                 BridgeStore.log(id,"Host action "+action+" extras="+intent.extras?.keySet()?.sorted()?.joinToString(","))
+                // v162：已知 key 里没有 lyric，但 CarWith 能按歌词句长重发，说明它内部有精确播放位置。
+                // 这里把 extras 的键名+值完整 dump 一次（键集合变化才打），确认 song/coverUrl 等
+                // 字段里有没有夹带位置、歌词时间轴或第二组进度键。纯观测，不改任何发送行为。
+                if(action=="carlife_vehicle_music_info"){
+                    val exKeys=intent.extras?.keySet()?.sorted()?.joinToString(",")?:"null"
+                    if(musicExtraKeys.get()!=exKeys){
+                        musicExtraKeys.set(exKeys)
+                        try{
+                            val sb=StringBuilder()
+                            intent.extras?.keySet()?.sorted()?.forEach{k->
+                                val v=runCatching{intent.extras?.get(k)}.getOrNull()
+                                sb.append(k).append('=').append(when(v){
+                                    null->"null"
+                                    is ByteArray->"bytes["+v.size+"]"
+                                    else->v.toString().take(90)
+                                }).append(" | ")
+                            }
+                            BridgeStore.log(id,"[carvex.np] music-info extras full keys="+exKeys+" values: "+sb)
+                        }catch(t:Throwable){
+                            BridgeStore.log(id,"[carvex.np] music-info extras dump failed: "+t.javaClass.simpleName)
+                        }
+                    }
+                }
                 if(action=="carlife_vehicle_music_info"){
                     val parsed=CarLifeMusicIntent.parse(intent)
                     if(parsed!=null){
