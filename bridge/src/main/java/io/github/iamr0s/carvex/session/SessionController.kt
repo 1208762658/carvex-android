@@ -363,10 +363,18 @@ class SessionController(
         fun aidlFresh():Boolean{val at=hostProgAtMs.get()
             return at>0L&&android.os.SystemClock.elapsedRealtime()-at<5_000L}
         val monotonicOn=System.getProperty("carvex.np.monotonic")?.trim()!="0"
+        // v159：宿主 intent 锚点新鲜（5 秒内重锚过）时，插值就是手机上真实播放位置。
+        // 20183 日志实证：CarWith 每 3~4 秒重发一次 intent，base 序列 1396→5399→9399→…
+        // 单调递增，没有一次回跳；而字节时钟与它的偏差在 0.4~2.4 秒之间随机抖动。
+        // 之前 progressNow 让字节时钟无条件压过插值，等于把"已转发"当成"已播放"，
+        // 车机上的滑条于是永远领先手机一两秒且忽多忽少——这就是"不同步"。
+        fun intentFresh():Boolean{val at=progAtMs.get()
+            return at>0L&&android.os.SystemClock.elapsedRealtime()-at<5_000L}
         fun progressNow(dur:Long):Long{
             val clocked=if(byteClockOn)audioClockElapsed() else null
-            // v155：有 AIDL 权威值就听它（主机毫秒进度），5 秒内新鲜；否则字节时钟兜底，最后才是插值。
-            var v=(if(aidlFresh())currentElapsedMs() else (clocked?:currentElapsedMs())).coerceAtLeast(0L)
+            // v155/v159：权威顺序 AIDL → 宿主 intent 插值 → 字节时钟 → 最后兜底插值。
+            val hostFresh=aidlFresh()||intentFresh()
+            var v=(if(hostFresh)currentElapsedMs() else (clocked?:currentElapsedMs())).coerceAtLeast(0L)
             // v156：AIDL 新鲜时禁止用单调锁——用户往后拖进度是合法"后退"，锁住就等于不响应拖动。
             if(monotonicOn&&dur>1L&&!aidlFresh()){
                 val last=lastSentElapsed.get()
@@ -412,6 +420,9 @@ class SessionController(
                             // 必须先把当前插值写回快照再发，deliverMusic 发的是 latestMusic 的对象本身。
                             val ticked=progressNow(dur)
                             val clocked=if(byteClockOn)audioClockElapsed() else null
+                            // v159：src 标出真正生效的时钟，便于一眼分辨是"宿主重锚"还是"字节外推"。
+                            val srcLabel=if(aidlFresh())"aidl" else if(intentFresh())"intent"
+                                else if(clocked!=null)"audio-clock" else "interp"
                             if(ticked!=track.elapsedMs)latestMusic.set(track.copy(elapsedMs=ticked))
                             // v147：默认走组1 增量，避免每拍重绘整卡（"进度条一卡一卡"的直接原因）。
                             // carvex.np.progressDelta=0 回退成完整快照投递。
@@ -433,7 +444,7 @@ class SessionController(
                             if(now-progLogAtMs.get()>10_000L){
                                 progLogAtMs.set(now)
                                 BridgeStore.log(id,"[carvex.np] progress ticked elapsed="+ticked+"ms src="+
-                                    (if(clocked!=null)"audio-clock" else "interp")+" ok="+sent+" of "+dur)
+                                    srcLabel+" ok="+sent+" of "+dur)
                             }
                         }
                     }
