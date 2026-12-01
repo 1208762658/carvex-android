@@ -385,6 +385,10 @@ class SessionController(
             return v
         }
         val progressTickerStarted=java.util.concurrent.atomic.AtomicBoolean(false)
+        // v160：车机上"最后一次收到的进度值"与时刻。组1 0xd 打开后车机会用本地计时器外推，
+        // 我们只按这个点算"车机此刻应该走到哪"，偏差够大才补一条，不再每拍整卡重绘。
+        val lastAirVal=java.util.concurrent.atomic.AtomicLong(-1)
+        val lastAirAt=java.util.concurrent.atomic.AtomicLong(0)
         val msLogAt=java.util.concurrent.atomic.AtomicLong(0)
         // v149：车机媒体卡按钮能控住 CarWith，但我们上报的状态永远停在"播放中"，
         // 于是车机图标不跟着变。以车机自己的 0xcd 按键为权威翻转本地状态。
@@ -423,6 +427,15 @@ class SessionController(
                             // v159：src 标出真正生效的时钟，便于一眼分辨是"宿主重锚"还是"字节外推"。
                             val srcLabel=if(aidlFresh())"aidl" else if(intentFresh())"intent"
                                 else if(clocked!=null)"audio-clock" else "interp"
+                            // v160：组1 0xd（SetTimeElapsedAvailable）已置 true，车机会用自己的
+                            // __continueElapsedTimeTimer 从"上次收到的 ElapsedTimeMS"起墙钟外推。
+                            // 所以这里不再每秒发整卡——每拍重绘正是"跳"的来源。
+                            // 只在"我们算的值 与 车机此刻应该走到哪 偏差 ≥800ms"时补一条纠偏；
+                            // 另加 15 秒心跳，万一车机没采纳 0xd 也不会让进度彻底冻死（并留下判据）。
+                            val airPos=if(lastAirAt.get()>0L) lastAirVal.get()+(now-lastAirAt.get()) else -1L
+                            val driftMs=if(airPos>=0L) kotlin.math.abs(ticked-airPos) else -1L
+                            val needPush=airPos<0L||driftMs>=800L||now-lastAirAt.get()>=15_000L
+                            if(needPush){
                             if(ticked!=track.elapsedMs)latestMusic.set(track.copy(elapsedMs=ticked))
                             // v147：默认走组1 增量，避免每拍重绘整卡（"进度条一卡一卡"的直接原因）。
                             // carvex.np.progressDelta=0 回退成完整快照投递。
@@ -438,13 +451,20 @@ class SessionController(
                                     progLogAtMs.set(now)
                                     BridgeStore.log(id,"[carvex.np] progress ticked delta="+ok+" elapsed="+ticked+"ms of "+dur)
                                 }
+                                if(ok){lastAirVal.set(ticked);lastAirAt.set(now)}
                                 continue@ticker
                             }
                             val sent=deliverMusic(replaceMedia=false)
+                            if(sent){lastAirVal.set(ticked);lastAirAt.set(now)}
                             if(now-progLogAtMs.get()>10_000L){
                                 progLogAtMs.set(now)
                                 BridgeStore.log(id,"[carvex.np] progress ticked elapsed="+ticked+"ms src="+
-                                    srcLabel+" ok="+sent+" of "+dur)
+                                    srcLabel+" ok="+sent+" drift="+driftMs+" of "+dur)
+                            }
+                            }else if(now-progLogAtMs.get()>10_000L){
+                                progLogAtMs.set(now)
+                                BridgeStore.log(id,"[carvex.np] progress held elapsed="+ticked+"ms src="+
+                                    srcLabel+" drift="+driftMs+" (host clock extrapolating, no repaint)")
                             }
                         }
                     }
@@ -584,7 +604,12 @@ class SessionController(
                     title=titleText,artist=artistText,
                     durationMs=info.duration.takeIf{it in 1..0xffffffffL},
                     queueIndex=info.index.toLong().takeIf{it>=0},queueCount=info.playlistSize.toLong().takeIf{it>0},
-                    persistentId=derivedId)
+                    persistentId=derivedId,
+                    // v160：组1 参数 0xd。这是固件 __continueElapsedTimeTimer 的启动位：
+                    // 866F 拿到 (1,0xd)=true 才会用"上次 ElapsedTimeMS + 墙钟"自己外推；
+                    // 为 null/false 时它只显示静态数值，且每收到一条 5001 就整卡重绘——
+                    // 那就是"跳"。此前这个字段一直是 null（data class 默认），从未发过。
+                    setTimeElapsedAvailable=true)
                 BridgeStore.log(id,"[carvex.artwork] nowplaying persistentId="+derivedId+" basis=artist+duration artist="+(artistText?:"")+" duration="+durationKey+" title="+(titleText?:""))
                 val durMs=info.duration.takeIf{it in 1..0xffffffffL}
                 var trackOut=track
@@ -608,7 +633,7 @@ class SessionController(
                     progDurHint.set(durMs);progArtistHint.set(artistText)
                     progPid.set(derivedId);progBaseMs.set(base);progAtMs.set(nowMs)
                     if(!sameTrack)lastAnchorMs.set(nowMs)
-                    if(!sameTrack&&!firstAnchor)lastSentElapsed.set(0L)
+                    if(!sameTrack&&!firstAnchor){lastSentElapsed.set(0L);lastAirVal.set(-1L)}
                     // v154：intent 只负责提供时长/曲目，elapsed 一律走统一出口，避免两套时钟打架。
                     val unified=progressNow(durMs)
                     trackOut=track.copy(elapsedMs=unified)
@@ -634,7 +659,7 @@ class SessionController(
                 }
                 // 大于 2 秒的跳变就是拖动（正常推进每秒才 1000ms 以内）。
                 val isSeek=prev>=0L&&kotlin.math.abs(progress-prev)>2_000L
-                if(isSeek)lastSentElapsed.set(progress)
+                if(isSeek){lastSentElapsed.set(progress);lastAirVal.set(-1L)}
                 hostProgAtMs.set(nowMs)
                 progBaseMs.set(progress);progAtMs.set(nowMs)
                 // v155：不再每条回调都重发整卡 0x5001——CarWith 若秒级回传，会和控制链路抢轮次，

@@ -370,7 +370,6 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
                 // 仪表导航（箭头/路名/剩余距离）一条真数据都发不出去。
                 // 门控沿用固件必需消息表：只有 5200/5203 出站、5201/5202 入站都声明了才接受。
                 0x5200->{
-                    val ok=runtime.send(0x5201,emptyList())
                     val sends=runtimeCapabilities.sentByAccessory.map{it.value}.toSet()
                     val receives=runtimeCapabilities.receivedByAccessory.map{it.value}.toSet()
                     val fields=command.fields
@@ -385,7 +384,20 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
                         }
                         else->NavigationGuidance.start(fields)
                     }
-                    log("VW-866F carplay-gate 0x5200 -> responded 0x5201 empty success sent="+ok+
+                    // v160：start 的应答从"空 5201"改成"回显车机请求的组件 id"。
+                    // 20183 实测：车机在 5200 里只给 component=[1]、mask=0，我们回了空 5201（无参数 0），
+                    // 随后又发了 4 条 5201 + 4 条 5202（全部 sent=true），仪表零反应。
+                    // 按 Route Guidance 的会话语义，start 的应答本身就是一条 RouteGuidanceUpdate，
+                    // 参数 0（可重复 u16）必须把"我接受哪些组件"回给车机；回空等于一个组件都没承认，
+                    // 车机没有落点就不会建立 HUD/仪表的渲染上下文——这才是"发了但不显示"的阻塞层。
+                    // carvex.nav.startAck=0 回退成 v14.5 的空包（既有成功样本）。
+                    val ackOn=System.getProperty("carvex.nav.startAck")?.trim()!="0"
+                    val ackFields=if(ackOn&&parsed!=null&&parsed.components.isNotEmpty())
+                        NavigationGuidance.route(NavigationGuidance.RouteUpdate(components=parsed.components))
+                    else emptyList()
+                    val ok=runtime.send(0x5201,ackFields)
+                    log("VW-866F carplay-gate 0x5200 -> responded 0x5201 ackFields="+ackFields.size+
+                        " ackComponents="+parsed?.components+" sent="+ok+
                         " navigation active="+NavigationGuidance.active+" components="+NavigationGuidance.components+
                         " mask="+NavigationGuidance.mask+(if(parsed==null)" (start rejected)" else " (start accepted)"))
                 }
