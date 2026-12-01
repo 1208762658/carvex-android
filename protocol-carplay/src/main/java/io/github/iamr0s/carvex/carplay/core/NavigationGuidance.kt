@@ -105,7 +105,14 @@ object NavigationGuidance {
         u8(12,update.distanceToManeuverUnits);update.maneuverList.forEach{add(13 to IapWire.be16(it))};u16(14,update.maneuverCount)
         update.beingShown?.let{add(15 to byteArrayOf(if(it)1 else 0))};u16(16,update.laneIndex);u16(17,update.laneTotal)
         update.laneShowing?.let{add(18 to byteArrayOf(if(it)1 else 0))}
-        if(mask and (1 shl 0) != 0){text(19,update.sourceName);update.sourceSupports?.let{add(20 to byteArrayOf(if(it)1 else 0))}}
+        // v158：866F 的 5200 只带 component=0x0001、没有参数 1..5，mask 恒为 0，
+        // 于是 19/20 一直被这道门挡住——我们从来没发过 SourceSupportsRouteGuidance。
+        // 固件（PCM3 同款判据）用它决定"是否允许车机渲染 metadata"，必须无条件发。
+        val forceSource=System.getProperty("carvex.nav.forceSource")?.trim()!="0"
+        if(forceSource||mask and (1 shl 0) != 0){
+            text(19,update.sourceName?:"CarVeX")
+            add(20 to byteArrayOf(if(update.sourceSupports?:true)1 else 0))
+        }
         // Firmware stores p4 at bit 4. Bit 3 is the derived 5204 outgoing-capability flag.
         if(mask and (1 shl 4) != 0){update.timezoneOffset?.let{require(it in 0..65535);add(21 to IapWire.be16(it))}}
         if(mask and (1 shl 5) != 0)u8(22,update.stopType)

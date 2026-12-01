@@ -461,10 +461,14 @@ class SessionController(
                 distanceToManeuverDisplay=s.maneuverText(),
                 maneuverList=if(maneuverType!=null)listOf(0) else emptyList(),
                 maneuverCount=if(maneuverType!=null)1 else null,
-                beingShown=true))
+                beingShown=true,
+                // v158：让车机知道"这条元数据可信"。缺这一位，仪表/HUD 会直接不渲染。
+                sourceName="CarVeX",
+                sourceSupports=true))
             scope.launch(Dispatchers.IO){
                 val routeSent=air.navigationRouteUpdate(route)
-                BridgeStore.log(id,"[carvex.nav] 5201 sent=$routeSent road=${s.road?:"-"} remain=${s.remainMeters?.toString()?:"-"} display=${s.remainText()?:"-"} state=${s.state?.toString()?:"-"}")
+                BridgeStore.log(id,"[carvex.nav] 5201 sent=$routeSent mask="+NavigationGuidance.mask+
+                    " src=CarVeX supports=true road=${s.road?:"-"} remain=${s.remainMeters?.toString()?:"-"} display=${s.remainText()?:"-"} state=${s.state?.toString()?:"-"}")
                 if(maneuverType==null){
                     BridgeStore.log(id,"[carvex.nav] 5202 skipped: turn=0 (no maneuver data)")
                     return@launch
@@ -485,6 +489,23 @@ class SessionController(
         }
         navPush.set(::pushSnapshot)
         // v92(20106) 自动标定回滚记录：v90 的合成轮播（types 1/2/3/5/8 各 6s）在 6.2 实车
+        val navProbeStarted=java.util.concurrent.atomic.AtomicBoolean(false)
+        // v158：CarWith 在本机从没发过 carlife_show_hud_info，没有导航数据时 5201 一次也不会出。
+        // carvex.nav.probe=1 每 5 秒推一条固定快照，专门验证"通道是否被车机接受"，
+        // 路名/机动类型可用 -Dcarvex.nav.road / -Dcarvex.nav.turn 覆盖。默认关，不污染真实会话。
+        fun startNavProbeIfRequested(){
+            if(System.getProperty("carvex.nav.probe")?.trim()!="1")return
+            if(!navProbeStarted.compareAndSet(false,true))return
+            BridgeStore.log(id,"[carvex.nav] probe started: fixed snapshot every 5s")
+            scope.launch(Dispatchers.IO){
+                val road=System.getProperty("carvex.nav.road")?:"CarVeX 导航测试"
+                val turn=System.getProperty("carvex.nav.turn")?.trim()?.toIntOrNull()?:2
+                while(!ended.get()){
+                    runCatching{pushSnapshot(NavigationSnapshot(road,500,200,turn,1,0))}
+                    Thread.sleep(5_000L)
+                }
+            }
+        }
         // 四段会话（53154da5/1ca28e9f/0e5dc972/3ea013bd）全部 5202 sent=true，车机导航零反应，
         // "合成轮播可探出固件机动枚举"假设被否证；且合成"标定typeN"路名与真实 HUD 推送在
         // 5201 上互相穿插污染。真实转向改走 carlife_show_hud_info 的 navi_turn 透传
@@ -624,6 +645,7 @@ class SessionController(
             }
             override fun optionalAction(intent:android.content.Intent){
                 if(ended.get())return
+                startNavProbeIfRequested()
                 val action=intent.action?:"null"
                 BridgeStore.update(id){it.copy(hostOptionalActions=it.hostOptionalActions+1)}
                 BridgeStore.log(id,"Host action "+action+" extras="+intent.extras?.keySet()?.sorted()?.joinToString(","))
