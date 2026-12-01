@@ -313,9 +313,14 @@ class SessionController(
         // v92(20106) 封面稳定闸状态：(上次提交时刻, 上次提交字节)。仅存于单会话作用域，
         // 会话结束自动作废；读写在 artwork IO 协程内串行发生，无需额外锁。
         val artworkGate=AtomicReference<Pair<Long,ByteArray>?>(null)
-        fun deliverMusic(replaceMedia:Boolean=true){synchronized(musicLock){
-            if(!ended.get())latestMusic.get()?.let{musicAir.get()?.nowPlaying(it,replaceMedia=replaceMedia)}
-        }}
+        // v157：返回发送结果。之前这里把 Boolean 丢掉，ticker 只证明"算出了值并调了函数"，
+        // 而 0x5001 是否真的过闸门（0x5000 订阅/控制会话就绪）完全不可见——"进度条不动"分不清是
+        // 我们没发还是车机不认。日志里必须能看到 ok=。
+        fun deliverMusic(replaceMedia:Boolean=true):Boolean=synchronized(musicLock){
+            if(ended.get())return false
+            latestMusic.get()?.let{return musicAir.get()?.nowPlaying(it,replaceMedia=replaceMedia)?:false}
+            return false
+        }
         // v139：「进度条不动」在本会话里是纯数据缺口，不是协议问题——CarWith 的音乐广播实测
         // 569 条、每次只有 6 个键（album/artist/cover/coverUrl/duration/song），从不带进度；
         // AIDL notifyMusicProgress 也没被调用过（音乐 intent 归一化一直打印 elapsed=false）。
@@ -424,11 +429,11 @@ class SessionController(
                                 }
                                 continue@ticker
                             }
-                            deliverMusic(replaceMedia=false)
+                            val sent=deliverMusic(replaceMedia=false)
                             if(now-progLogAtMs.get()>10_000L){
                                 progLogAtMs.set(now)
                                 BridgeStore.log(id,"[carvex.np] progress ticked elapsed="+ticked+"ms src="+
-                                    (if(clocked!=null)"audio-clock" else "interp")+" of "+dur)
+                                    (if(clocked!=null)"audio-clock" else "interp")+" ok="+sent+" of "+dur)
                             }
                         }
                     }
