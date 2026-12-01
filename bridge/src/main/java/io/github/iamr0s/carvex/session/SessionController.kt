@@ -388,6 +388,8 @@ class SessionController(
         // v160：车机上"最后一次收到的进度值"与时刻。组1 0xd 打开后车机会用本地计时器外推，
         // 我们只按这个点算"车机此刻应该走到哪"，偏差够大才补一条，不再每拍整卡重绘。
         val lastAirVal=java.util.concurrent.atomic.AtomicLong(-1)
+        // v161：纯歌词刷新的日志节流（30 秒一条），避免把"去重生效"变成日志洪水。
+        val dedupLogAtMs=java.util.concurrent.atomic.AtomicLong(0)
         val lastAirAt=java.util.concurrent.atomic.AtomicLong(0)
         val msLogAt=java.util.concurrent.atomic.AtomicLong(0)
         // v149：车机媒体卡按钮能控住 CarWith，但我们上报的状态永远停在"播放中"，
@@ -640,10 +642,33 @@ class SessionController(
                     if(!sameTrack)BridgeStore.log(id,"[carvex.np] progress anchor reset pid="+derivedId+" duration="+durMs)
                     startProgressTicker()
                 }
+                // v161：CarWith 把"歌词推进"和"曲目信息"共用同一个广播——歌词每换一句就重发一次
+                // carlife_vehicle_music_info，extras 里 album/artist/cover/coverUrl/duration/song 全都没变。
+                // 20183 日志实证：04:2x 段 17 条 music_info -> 17 条 intent progress anchor，一一对应，
+                // 间隔 3~4 秒，正是歌词句长；整段日志 742 次 action -> 740 条 anchor。
+                // 而我们每收到一条就 deliverMusic()（replaceMedia=true，整卡带封面引用），
+                // 车机每拍重绘整张媒体卡——这就是"歌词换一句、进度条跳一下"。
+                // 现在只在这几项真的变了才发整卡；纯歌词触发只更新本地快照，进度交给 ticker 的纠偏。
+                val prevTrack=latestMusic.get()
+                val metaChanged=prevTrack==null||
+                    prevTrack.persistentId!=trackOut.persistentId||
+                    prevTrack.title!=trackOut.title||
+                    prevTrack.artist!=trackOut.artist||
+                    prevTrack.durationMs!=trackOut.durationMs||
+                    prevTrack.status!=trackOut.status||
+                    prevTrack.album!=trackOut.album
                 latestMusic.set(trackOut)
-                scope.launch(Dispatchers.IO){
-                    runCatching{deliverMusic()}
-                        .onFailure{BridgeStore.log(id,"nowplaying send failed: "+it.javaClass.simpleName)}
+                val dedupAt=android.os.SystemClock.elapsedRealtime()
+                if(!metaChanged){
+                    if(dedupAt-dedupLogAtMs.get()>30_000L){
+                        dedupLogAtMs.set(dedupAt)
+                        BridgeStore.log(id,"[carvex.np] intent dedup lyrics-only no repaint pid="+trackOut.persistentId+" title="+(trackOut.title?:""))
+                    }
+                }else{
+                    scope.launch(Dispatchers.IO){
+                        runCatching{deliverMusic()}
+                            .onFailure{BridgeStore.log(id,"nowplaying send failed: "+it.javaClass.simpleName)}
+                    }
                 }
             }
             override fun musicProgress(progress:Long){
