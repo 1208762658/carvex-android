@@ -134,6 +134,24 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
     private val audioTransports=java.util.concurrent.ConcurrentHashMap<Int,NegotiatedAudioTransport>()
     @Volatile private var videoFrames=0L
     @Volatile private var lastVideoNanos=0L
+    /** v163：车机点自己的"返回原生系统"图标时，会通过 RTSP 发 `requestUI` 且**不带 url**。
+     *  那不是在请求某个 App 界面，而是"请停止向我发送投射画面"。iPhone 的做法是回 200、
+     *  停发 UI 视频、但保留 iAP2/AirPlay 会话与音频通道——所以切回快、音频不断。
+     *  这里照做：置一个带截止时间的视频闸门，只丢 `config=false` 的帧，
+     *  keepAlive 与 config 帧照发（不丢 keepalive 就不会被判流丢失）。
+     *  闸门必须有自动到期，否则车机若不切、我们又不恢复，就变成永久黑屏。 */
+    @Volatile private var videoHold=false
+    @Volatile private var videoHoldUntil=0L
+    @Volatile private var videoHoldDropped=0L
+    fun holdVideo(ms:Long,reason:String){
+        videoHold=true;videoHoldUntil=System.currentTimeMillis()+ms;videoHoldDropped=0L
+        log("carvex.ui video hold "+ms+"ms reason="+reason)
+    }
+    fun releaseVideo(reason:String){
+        if(!videoHold)return
+        videoHold=false
+        log("carvex.ui video resumed reason="+reason+" dropped="+videoHoldDropped)
+    }
     /** Local recovery policy: remember explicit navigation SETUP refusals for this session only. */
     private val rejectedPromptRoutes=java.util.concurrent.ConcurrentHashMap.newKeySet<CarPlayAudioPlan.Route>()
     /** 每条流响应里的 streamID，仅用于诊断；固件音频关闭路径不把它写入 TEARDOWN。 */
@@ -1326,6 +1344,9 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
             "hidSendReport"->{
                 val s=screen
                 val data=p["hidReport"] as? ByteArray
+                // v163：车机在原生界面里点回 CarPlay 时，第一条触摸就会走到这里。
+                // 有人碰屏幕就说明它已经回到投射画面，立刻撤掉视频闸门，不等 6 秒到期。
+                runCatching{releaseVideo("hid-report")}
                 val reportUuid=p["uuid"] as? String
                 // 通道确认：本会话第一条 HID 报告先留一行（不管认不认识、有没有屏）。
                 // 没有这一行，就是"报告根本没进来"——这是分辨"车机没发"与"我们没认"的分界线。
@@ -1375,10 +1396,18 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
                     ?:(p["url"] as? String)?.takeIf{it.isNotBlank()}
                 // 固件：params/url 可缺，无 URL 仍通知并成功（ch10 §2.5）。
                 if(url==null){
-                    log("RTSP requestUI without url; acknowledged without action")
+                    // v163：这是车机本地"返回原生系统"图标的语义——它要我们停止投射画面，
+                    // 而不是要某个 App 的界面。旧代码回了 200 就什么都不做，车机等不到画面停，
+                    // 原生界面自然出不来（现场就是"点了没反应"）。
+                    // 20183 日志里这类无 url 的 requestUI 共 7 次，全部走到这条空分支。
+                    log("RTSP requestUI without url -> hold video 6s (leave CarPlay UI)")
+                    holdVideo(6_000L,"requestUI")
+                    runCatching{uiRequest("")}
                     return 200 to byteArrayOf()
                 }
                 log("${"RTSP requestUI url="}${url}")
+                // v163：带 url 的 requestUI 是"切到某个界面"，画面还得继续，撤掉闸门。
+                runCatching{releaseVideo("requestUI-url")}
                 (if(uiRequest(url))200 else 400) to byteArrayOf()
             }
             "setNightMode"->{
@@ -2092,6 +2121,12 @@ class AirSession(private val context:Context,private val path:NetworkPath,privat
     }}
     fun send(packet:ByteArray,config:Boolean,ptsMonoUs:Long?):Unit=videoDiagnostics.trace(if(config)"config" else "frame"){ticket->synchronized(this){
         if(stopping)return@synchronized
+        // v163：requestUI(无 url) 之后的一小段时间里不再投递画面帧；config 帧与 keepAlive 不受影响。
+        if(!config&&videoHold){
+            if(System.currentTimeMillis()<videoHoldUntil){videoHoldDropped++;return@synchronized}
+            videoHold=false
+            log("carvex.ui video hold expired after "+videoHoldDropped+" dropped frames")
+        }
         videoDiagnostics.phase(ticket,VideoSendDiagnostics.Phase.ENCRYPT)
         check(screen!=null);val socket=video?:error("No video socket")
 
